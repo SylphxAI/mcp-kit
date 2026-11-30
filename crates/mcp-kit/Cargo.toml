@@ -16,7 +16,7 @@ name = "mcp_kit"
 [dependencies]
 anyhow = "1"
 dirs = "6"
-rmcp = { version = "3.4", default-features = false, features = ["server", "transport-io"], optional = true }
+rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io"], optional = true }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-std"], optional = true }
 toml_edit = { version = "0.23", optional = true }
@@ -25,13 +25,15 @@ sha2 = { version = "0.10", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 ureq = { version = "3", optional = true }
 base64 = { version = "0.22", optional = true }
-ed25519-dalek = { version = "2", optional = true }
+# Require the fixed curve25519-dalek release in downstream lockfiles too.
+curve25519-dalek = { version = "5.1.0", default-features = false, optional = true }
+ed25519-dalek = { version = "3", optional = true }
 axum = { version = "0.8", default-features = false, features = ["tokio", "http1", "json"], optional = true }
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"], optional = true }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"], optional = true }
 fs2 = { version = "0.4", optional = true }
 getrandom = { version = "0.2", optional = true }
 tempfile = { version = "3", optional = true }
-url = { version = "2", optional = true }
+url = { version = "2.5.9", optional = true }
 
 [features]
 default = ["server", "setup"]
@@ -43,20 +45,20 @@ setup = ["dep:toml_edit"]
 embed = ["dep:serde", "dep:sha2", "dep:unicode-normalization", "dep:ureq"]
 
 # Offline-verified Ed25519 licence tokens for a Pro tier (`mcp_kit::licence`).
-licence = ["dep:base64", "dep:ed25519-dalek", "dep:serde", "dep:ureq", "dep:toml_edit", "dep:fs2", "dep:getrandom", "dep:tempfile", "dep:url"]
+licence = ["dep:base64", "dep:curve25519-dalek", "dep:ed25519-dalek", "dep:serde", "dep:ureq", "dep:toml_edit", "dep:fs2", "dep:getrandom", "dep:tempfile", "dep:url"]
 
 # The same server over Streamable HTTP as an OAuth resource server: RFC 9728
 # metadata and an audience-bound JWT bearer check (`mcp_kit::remote`).
-remote = ["server", "rmcp/transport-streamable-http-server", "tokio/net", "dep:axum", "dep:jsonwebtoken", "dep:ureq"]
+remote = ["server", "rmcp/transport-streamable-http-server", "tokio/net", "dep:axum", "dep:curve25519-dalek", "dep:jsonwebtoken", "dep:ureq"]
 
 # Lexical primitives without product ranking.
 search = []
 
 [dev-dependencies]
 tempfile = "3"
-rmcp = { version = "3.4", default-features = false, features = ["server", "client", "transport-io"] }
+rmcp = { version = "3.9", default-features = false, features = ["server", "client", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-std", "io-util", "macros"] }
-p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 
 [[example]]
 name = "licence_server"
