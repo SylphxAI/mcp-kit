@@ -16,7 +16,7 @@ name = "mcp_kit"
 [dependencies]
 anyhow = "1"
 dirs = "6"
-rmcp = { version = "3.4", default-features = false, features = ["server", "transport-io"], optional = true }
+rmcp = { version = "3.9", default-features = false, features = ["server", "transport-io"], optional = true }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-std"], optional = true }
 toml_edit = { version = "0.23", optional = true }
@@ -33,7 +33,7 @@ jsonwebtoken = { version = "12", default-features = false, features = ["rust_cry
 fs2 = { version = "0.4", optional = true }
 getrandom = { version = "0.2", optional = true }
 tempfile = { version = "3", optional = true }
-url = { version = "2", optional = true }
+url = { version = "2.5.9", optional = true }
 
 [features]
 default = ["server", "setup"]
@@ -56,9 +56,9 @@ search = []
 
 [dev-dependencies]
 tempfile = "3"
-rmcp = { version = "3.4", default-features = false, features = ["server", "client", "transport-io"] }
+rmcp = { version = "3.9", default-features = false, features = ["server", "client", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-std", "io-util", "macros"] }
-p256 = { version = "0.13", features = ["ecdsa", "pem"] }
+p256 = { version = "0.14", features = ["ecdsa", "pem"] }
 
 [[example]]
 name = "licence_server"
