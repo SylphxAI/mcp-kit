@@ -61,7 +61,7 @@ runs:
     - name: Authorize Homebrew
       if: inputs.homebrew-tap != ''
       id: tap-token
-      uses: SylphxAI/.github/.github/actions/broker-write-token@153916fe132a4de92b55c3f3fc220bc9fc6e44ec
+      uses: SylphxAI/.github/.github/actions/broker-write-token@main
       with:
         trust-policy: ${{ inputs.trust-policy }}
         ci-name: ${{ inputs.ci-name }}
@@ -69,7 +69,7 @@ runs:
     - name: Authorize Scoop
       if: inputs.scoop-bucket != ''
       id: bucket-token
-      uses: SylphxAI/.github/.github/actions/broker-write-token@153916fe132a4de92b55c3f3fc220bc9fc6e44ec
+      uses: SylphxAI/.github/.github/actions/broker-write-token@main
       with:
         trust-policy: ${{ inputs.trust-policy }}
         ci-name: ${{ inputs.ci-name }}
