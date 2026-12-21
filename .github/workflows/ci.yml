@@ -2,54 +2,189 @@ name: ci
 
 on:
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   merge_group:
+    types: [checks_requested]
   push:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  test:
-    if: github.event_name != 'merge_group'
+  # Gate 1: static-and-policy (gates all heavy and cross-OS jobs).
+  static-and-policy:
+    name: static-and-policy
+    if: ${{ github.repository_id == '1387402800' && github.event.repository.visibility == 'public' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+      checks: read
+    outputs:
+      short-circuit: ${{ steps.tree.outputs.short-circuit || 'false' }}
+      base: ${{ steps.range.outputs.base || '' }}
     steps:
-      - uses: actions/checkout@v4
-      - name: PyPI wheel build and recovery (offline)
-        run: python3 -B -m unittest discover -s scripts -p test_pypi_wheels.py -v
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - id: tree
+        uses: SylphxAI/.github/.github/actions/tree-verified-check@main
+        with:
+          check-name: ci-ok
+
+      - name: Checkout repository
+        if: steps.tree.outputs.short-circuit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - id: range
+        if: steps.tree.outputs.short-circuit != 'true'
+        uses: SylphxAI/.github/.github/actions/ci-range@main
+
+      - name: Stack and architecture conformance
+        if: steps.tree.outputs.short-circuit != 'true'
+        uses: SylphxAI/.github/.github/actions/stack-conformance@main
+        with:
+          base: ${{ steps.range.outputs.base }}
+
+      - name: Enforce workflow lint and anti-theater rules
+        if: steps.tree.outputs.short-circuit != 'true'
+        uses: SylphxAI/.github/.github/actions/workflow-lint@main
+        with:
+          contract-mode: enforce
+
+      - name: Plain language check
+        if: steps.tree.outputs.short-circuit != 'true' && github.event_name != 'merge_group'
+        uses: SylphxAI/.github/.github/actions/plain-language@main
+
+      - name: Non-v7 ids on added lines (owner standards/identifiers.md)
+        if: steps.tree.outputs.short-circuit != 'true' && github.event_name != 'merge_group'
+        uses: SylphxAI/.github/.github/actions/identifiers@main
+
+      - name: Chat senders policy check
+        if: steps.tree.outputs.short-circuit != 'true'
+        uses: SylphxAI/.github/.github/actions/chat-senders@main
+        with:
+          mode: fail
+
+      - if: steps.tree.outputs.short-circuit != 'true'
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo clippy --locked --no-default-features --features embed -- -D warnings
-      - run: cargo test --locked --all-features
+
+      - if: steps.tree.outputs.short-circuit != 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Clippy (all features)
+        if: steps.tree.outputs.short-circuit != 'true'
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Clippy (embed only)
+        if: steps.tree.outputs.short-circuit != 'true'
+        run: cargo clippy --locked --no-default-features --features embed -- -D warnings
+
+  # Gate 2: formal-proofs (manifest opt-out verified).
+  formal-proofs:
+    name: formal-proofs
+    needs: [static-and-policy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Verify formal opt-out manifest
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: |
+          python3 - <<'PY'
+          import pathlib, tomllib
+          ci = tomllib.loads(pathlib.Path("sylphx.toml").read_text(encoding="utf-8")).get("ci", {})
+          assert ci.get("formal") == "none" and str(ci.get("formal_reason", "")).strip(), ci
+          print("formal-proofs: manifest opt-out verified")
+          PY
+
+  # Gate 3: real-contracts (Rust tests, model2vec vector parity, semver, packaging contracts).
+  real-contracts:
+    name: real-contracts
+    needs: [static-and-policy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: PyPI wheel build and recovery (offline)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: python3 -B -m unittest discover -s scripts -p test_pypi_wheels.py -v
+
+      - if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+
+      - if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Rust tests (all features)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: cargo test --locked --all-features
+
       # The embedding tokenizer and vectors against model2vec itself.
-      - uses: actions/cache@v4
+      - name: Cache model2vec fixture
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: /tmp/m2v
           key: model2vec-potion-code-16M-v2-${{ hashFiles('crates/mcp-kit/tests/model2vec_expected.py') }}
+
       - name: Embeddings match model2vec
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: |
           set -euo pipefail
           d=/tmp/m2v
-          if [ ! -f $d/expected.json ]; then
-            mkdir -p $d
+          if [ ! -f "$d/expected.json" ]; then
+            mkdir -p "$d"
             rev=e9d2a44ca6a05ac6685f3b23709ea57eb7352d5b
             for f in tokenizer.json model.safetensors config.json; do
-              curl -fsSL -o $d/$f "https://huggingface.co/minishlab/potion-code-16M-v2/resolve/$rev/$f"
+              curl -fsSL -o "$d/$f" "https://huggingface.co/minishlab/potion-code-16M-v2/resolve/$rev/$f"
             done
             python3 -m venv /tmp/venv && /tmp/venv/bin/pip -q install model2vec==0.9.0
-            /tmp/venv/bin/python crates/mcp-kit/tests/model2vec_expected.py $d
+            /tmp/venv/bin/python crates/mcp-kit/tests/model2vec_expected.py "$d"
           fi
-          SYLPHX_MODEL_TEST_DIR=$d cargo test --locked --features embed matches_model2vec -- --nocapture
+          SYLPHX_MODEL_TEST_DIR="$d" cargo test --locked --features embed matches_model2vec -- --nocapture
+
+      - name: Install cargo-semver-checks
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: cargo install --locked cargo-semver-checks --version 0.51.0
+
+      - name: Public API compatibility, including licence
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        env:
+          BASELINE: ${{ needs.static-and-policy.outputs.base || github.event.pull_request.base.sha || github.event.merge_group.base_sha || 'origin/main' }}
+        run: cargo semver-checks --package sylphx-mcp-kit --all-features --baseline-rev "$BASELINE" --release-type patch
+
       - name: Launcher runs a platform binary and forwards the exit code
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: |
           set -euo pipefail
           d=$(mktemp -d)
@@ -60,131 +195,148 @@ jobs:
           cp npm/launcher.js "$d/pkg/bin/tool.js"
           set +e; out=$(NODE_PATH="$d/node_modules" node "$d/pkg/bin/tool.js" a b); code=$?; set -e
           test "$out" = "tool a b" && test "$code" = 3
+
       - name: npm propagation wait (offline)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: bash scripts/npm-settle.test.sh
+
       - name: Registry retry (offline)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: bash scripts/registry-retry.test.sh
+
       - name: MCP Bundles build, validate and run
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: node --test scripts/mcpb.test.mjs
+
       - name: Homebrew formula and Scoop manifest
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: node --test scripts/package-managers.test.mjs scripts/publish-package-managers.test.mjs
 
-  release-recovery:
-    if: github.event_name != 'merge_group' && github.event.repository.private == false
+  # Gate 4: scale-and-chaos (N/A for packaging helper crate).
+  scale-and-chaos:
+    name: scale-and-chaos
+    needs: [static-and-policy]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: No server DST or physical lock-budget workload
+        run: |
+          echo "scale-and-chaos: N/A for standalone packaging/helper crate"
+
+  # Gate 5: e2e-and-live-truth (Linux release-recovery + trusted-publisher unit tests).
+  e2e-and-live-truth:
+    name: e2e-and-live-truth
+    needs: [static-and-policy, real-contracts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 24
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '24'
+
+      - name: Release planning and native recovery (offline)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: node --test scripts/release.test.mjs
+
+      - name: Trusted-publisher helper unit tests (offline)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: python3 -B -m unittest discover -s scripts -p test-ensure-trusted-publishers.py -v
+
+  other-os:
+    name: test other OS
+    needs: [static-and-policy]
+    if: needs.static-and-policy.outputs.short-circuit != 'true'
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: [macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+      - run: cargo test --locked --all-features
+
+  release-recovery:
+    name: release-recovery
+    needs: [static-and-policy]
+    if: needs.static-and-policy.outputs.short-circuit != 'true' && github.event_name != 'merge_group'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: '24'
       - name: Release planning and native recovery (offline)
         run: node --test scripts/release.test.mjs
 
-  semver:
-    # Standard hosted runners are free only for public repositories.
-    if: github.event_name == 'merge_group' || github.event.repository.private == false
-    runs-on: ${{ github.event_name == 'merge_group' && 'sylphx-linux-standard-merge' || 'ubuntu-latest' }}
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - run: cargo install --locked cargo-semver-checks --version 0.51.0
-      - name: Public API compatibility, including licence
-        env:
-          BASELINE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || 'origin/main' }}
-        # Require compatibility even when a 0.x minor version is bumped.
-        run: cargo semver-checks --package sylphx-mcp-kit --all-features --baseline-rev "$BASELINE" --release-type patch
-
-  plain-language:
-    if: github.event_name != 'merge_group'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: SylphxAI/.github/.github/actions/plain-language@main
-
-  identifiers:
-    if: github.event_name != 'merge_group'
-    name: Identifiers
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-          fetch-depth: 0
-      - name: Non-v7 ids on added lines (owner standards/identifiers.md)
-        uses: SylphxAI/.github/.github/actions/identifiers@main
-
-  chat-senders:
-    # Standard hosted runners are free only for public repositories.
-    if: github.event_name == 'merge_group' || github.event.repository.private == false
-    runs-on: ${{ github.event_name == 'merge_group' && 'sylphx-linux-standard-merge' || 'ubuntu-latest' }}
-    timeout-minutes: 5
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-      - uses: SylphxAI/.github/.github/actions/chat-senders@main
-        with:
-          mode: fail
-
-  other-os:
-    # A plain name: GitHub adds the matrix value, and a skipped job does not
-    # show an unexpanded `${{ matrix.os }}`.
-    name: test other OS
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      matrix:
-        os: [macos-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - run: cargo test --locked --all-features
-
-  ci:
-    if: always()
-    needs: [test, release-recovery, semver, plain-language, identifiers, chat-senders, other-os]
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - env:
-          RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: |
-          for r in $RESULTS; do case "$r" in success|skipped) ;; *) exit 1 ;; esac; done
-
-  # The org-wide required check name. Skipped lanes pass; a failed or
-  # cancelled lane fails.
+  # Single top-level required verdict publishing exact check name `ci-ok`.
   ci-ok:
+    name: ci-ok
     if: always()
-    needs: [test, release-recovery, semver, plain-language, identifiers, chat-senders, other-os]
-    # The reserved gate pool (Kueue queue scale-set-gate, never lends): an
-    # `if: always()` verdict still runs after its run is cancelled, and that run
-    # keeps its concurrency group until it does, so on a busy build pool a
-    # superseded run held the next one (SylphxAI/agents#4222, 2026-10-02).
-    runs-on: sylphx-linux-control
+    needs: [static-and-policy, formal-proofs, real-contracts, scale-and-chaos, e2e-and-live-truth, other-os, release-recovery]
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       contents: read
       pull-requests: read
     steps:
-      - uses: SylphxAI/.github/.github/actions/needs-pass@main
+      - name: Require all 5 gates and cross-OS lanes
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          SHORT_CIRCUIT: ${{ needs.static-and-policy.outputs.short-circuit || 'false' }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          jq -en \
+            --argjson needs "$NEEDS" \
+            --arg sc "$SHORT_CIRCUIT" \
+            --arg ev "$EVENT_NAME" '
+            ["static-and-policy", "formal-proofs", "real-contracts", "scale-and-chaos", "e2e-and-live-truth"] as $core
+            | (all($core[]; $needs[.].result == "success"))
+            and (
+              if $sc == "true" then
+                $needs["other-os"].result == "skipped"
+                and $needs["release-recovery"].result == "skipped"
+              else
+                $needs["other-os"].result == "success"
+                and (
+                  if $ev == "merge_group" then
+                    $needs["release-recovery"].result == "skipped"
+                  else
+                    $needs["release-recovery"].result == "success"
+                  end
+                )
+              end
+            )
+          '
+
+      - uses: SylphxAI/.github/.github/actions/ci-ok@main
         with:
           needs: ${{ toJSON(needs) }}
-          required: >-
-            other-os,
-            ${{ (github.event_name != 'merge_group') && 'test,identifiers' || '' }},
-            ${{ (github.event_name != 'merge_group' && github.event.repository.private == false) && 'release-recovery' || '' }},
-            ${{ (github.event_name == 'merge_group' || github.event.repository.private == false) && 'semver,chat-senders' || '' }}
+          required: static-and-policy,formal-proofs,real-contracts,scale-and-chaos,e2e-and-live-truth
