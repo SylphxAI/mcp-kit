@@ -19,7 +19,6 @@ Layout: `crates/mcp-kit/src` (`server`, `setup`, `roots`, `embed`),
 - Embedding vectors must equal `model2vec` output: the servers' stored indexes
   depend on it.
 - No product-specific logic here: a server's tools stay in its own repository.
-- Follow the [owner standards](https://github.com/SylphxAI/owner/tree/main/standards).
 
 ## Judged by
 
