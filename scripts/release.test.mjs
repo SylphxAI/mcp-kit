@@ -401,7 +401,7 @@ test('later same-version main B recovers four platforms and compiles missing pla
   const workflow = readFileSync(new URL('../.github/workflows/release.yml', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
   for (const job of ['build', 'publish', 'docker']) {
     const section = workflow.slice(workflow.indexOf(`\n  ${job}:\n`) + 1).split(/\n  [a-z][a-z-]*:/)[0];
-    assert.match(section, /- uses: actions\/checkout@v4\n        with:\n          ref: \$\{\{ needs.check.outputs.canonical \}\}/);
+    assert.match(section, /- uses: actions\/checkout@[0-9a-f]{40}(?: # v\d+)?\n        with:\n          ref: \$\{\{ needs.check.outputs.canonical \}\}/);
     assert.match(section, /repository: SylphxAI\/mcp-kit\n          ref: \$\{\{ inputs.kit-ref \}\}/);
   }
   const newIdentity = nativeIdentity(name, version, missingKey, Buffer.from('new binary'), result.canonical);
