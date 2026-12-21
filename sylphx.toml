@@ -1,5 +1,6 @@
 [ci]
 standard = "5-gate"
 classes = ["release"]
+crates_publish_workflows = ["publish.yml"]
 formal = "none"
 formal_reason = "Standalone Rust/JS MCP packaging and helper crate (not in core_formal_required_repos); verified by dual-feature cargo clippy -D warnings, cargo-semver-checks, model2vec vector parity, cross-OS Linux/macOS/Windows tests, and offline release/packaging contract tests."
