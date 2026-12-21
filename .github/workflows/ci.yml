@@ -72,22 +72,6 @@ jobs:
         with:
           mode: fail
 
-      - if: steps.tree.outputs.short-circuit != 'true'
-        uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
-        with:
-          components: clippy
-
-      - if: steps.tree.outputs.short-circuit != 'true'
-        uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-
-      - name: Clippy (all features)
-        if: steps.tree.outputs.short-circuit != 'true'
-        run: cargo clippy --locked --all-targets --all-features -- -D warnings
-
-      - name: Clippy (embed only)
-        if: steps.tree.outputs.short-circuit != 'true'
-        run: cargo clippy --locked --no-default-features --features embed -- -D warnings
-
   # Gate 2: formal-proofs (manifest opt-out verified).
   formal-proofs:
     name: formal-proofs
@@ -109,7 +93,8 @@ jobs:
           python3 - <<'PY'
           import pathlib, tomllib
           ci = tomllib.loads(pathlib.Path("sylphx.toml").read_text(encoding="utf-8")).get("ci", {})
-          assert ci.get("formal") == "none" and str(ci.get("formal_reason", "")).strip(), ci
+          reason = ci.get("formal_reason")
+          assert ci.get("formal") == "none" and isinstance(reason, str) and reason.strip(), ci
           print("formal-proofs: manifest opt-out verified")
           PY
 
@@ -141,9 +126,19 @@ jobs:
 
       - if: needs.static-and-policy.outputs.short-circuit != 'true'
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          components: clippy
 
       - if: needs.static-and-policy.outputs.short-circuit != 'true'
         uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+
+      - name: Clippy (all features)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+
+      - name: Clippy (embed only)
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
+        run: cargo clippy --locked --no-default-features --features embed -- -D warnings
 
       - name: Rust tests (all features)
         if: needs.static-and-policy.outputs.short-circuit != 'true'
@@ -222,6 +217,7 @@ jobs:
       contents: read
     steps:
       - name: No server DST or physical lock-budget workload
+        if: needs.static-and-policy.outputs.short-circuit != 'true'
         run: |
           echo "scale-and-chaos: N/A for standalone packaging/helper crate"
 
@@ -252,7 +248,7 @@ jobs:
 
       - name: Trusted-publisher helper unit tests (offline)
         if: needs.static-and-policy.outputs.short-circuit != 'true'
-        run: python3 -B -m unittest discover -s scripts -p test-ensure-trusted-publishers.py -v
+        run: python3 -B scripts/test-ensure-trusted-publishers.py -v
 
   other-os:
     name: test other OS
