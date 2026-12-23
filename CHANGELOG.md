@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.20
+
+- Check the running executable before saving a PATH entry. Detected setup leaves unrelated registrations alone when adding or removing a server. Restore npm setup’s original Claude JSON behavior.
+
 ## 0.8.18
 
 - Add optional `node-version-file` for native builds. Use the version file from the canonical source commit and skip Node.js setup on older commits without it.

@@ -122,30 +122,30 @@ pub enum Change {
 /// Unknown client IDs are errors before any configuration is changed.
 /// Returns how many clients changed, printing one line per client.
 pub fn run(server: &Server, opts: &Options) -> Result<usize> {
-    run_with(server, opts, || server.launch(), false)
+    run_with(server, opts, || server.launch(), None)
 }
 
 /// Like `run`, but pick a launch command for the current installation.
 /// Pass the executable name and optionally its PyPI distribution name.
-/// Rerunning setup also updates an existing user-scoped Claude Code stdio
-/// entry, without launching the old command to check whether it works.
+/// Updates and removes only matching stdio launches. Conflicts are reported
+/// without running or changing the existing command.
 pub fn run_detected(server: &Server, opts: &Options, binary: &str, pypi_package: Option<&str>) -> Result<usize> {
-    run_with(server, opts, || server.launch_detected(binary, pypi_package), true)
+    run_with(server, opts, || server.launch_detected(binary, pypi_package), Some((binary, pypi_package)))
 }
 
 fn run_with(
     server: &Server,
     opts: &Options,
     launch: impl FnOnce() -> (String, Vec<String>),
-    edit_claude_config: bool,
+    detected: Option<(&str, Option<&str>)>,
 ) -> Result<usize> {
     let home = dirs::home_dir().unwrap_or_default();
     let config = dirs::config_dir().unwrap_or_else(|| home.join(".config"));
-    let claude = edit_claude_config.then(|| {
+    let claude = detected.map(|_| {
         std::env::var_os("CLAUDE_CONFIG_DIR").filter(|p| !p.is_empty())
             .map_or_else(|| home.clone(), PathBuf::from).join(".claude.json")
     });
-    run_in(server, opts, &home, &config, on_path, launch, claude.as_deref())
+    run_in(server, opts, &home, &config, on_path, launch, claude.as_deref().zip(detected))
 }
 
 fn validate_client_ids(ids: &[String], clients: &[Client]) -> Result<()> {
@@ -173,14 +173,25 @@ fn run_in(
     config: &Path,
     on_path: impl Fn(&str) -> bool,
     launch: impl FnOnce() -> (String, Vec<String>),
-    claude_config: Option<&Path>,
+    detected: Option<(&Path, (&str, Option<&str>))>,
 ) -> Result<usize> {
     let clients = clients(home, config, on_path("codex"));
     if let Some(ids) = &opts.clients {
         validate_client_ids(ids, &clients)?;
     }
 
-    let (cmd, args) = if opts.remove { (String::new(), Vec::new()) } else { launch() };
+    let selected = launch();
+    let (cmd, args) = &selected;
+    let claude_config = detected.map(|(path, _)| path);
+    // Only exact commands generated for this server establish ownership.
+    // Removal uses the same identities as migration, never just the name.
+    let known = detected.map(|(_, (binary, package))| {
+        let mut launches = vec![server.launch(), selected.clone()];
+        if let Some(package) = package {
+            launches.push(launch::uvx(server, binary, package));
+        }
+        launches
+    });
     let mut touched = 0;
     let mut found = 0;
     for mut c in clients {
@@ -197,11 +208,11 @@ fn run_in(
         }
         found += 1;
         let res = if c.id == "claude-code" && claude_config.is_none() && on_path("claude") {
-            claude_cli(&server.name, &cmd, &args, opts)
+            claude_cli(&server.name, cmd, args, opts)
         } else if c.format == Format::CodexToml {
-            edit_codex(&c.config, &server.name, &cmd, &args, opts)
+            edit_codex(&c.config, &server.name, cmd, args, opts, known.as_deref())
         } else {
-            edit_json(&c.config, c.format, &server.name, &cmd, &args, opts)
+            edit_json(&c.config, c.format, &server.name, cmd, args, opts, known.as_deref())
         };
         match res {
             Ok(Change::Unchanged) => println!("  = {:<17} already configured ({})", c.label, c.config.display()),
@@ -260,28 +271,33 @@ fn write_json(path: &Path, v: &Value) -> Result<()> {
     Ok(())
 }
 
-fn edit_json(path: &Path, fmt: Format, name: &str, cmd: &str, args: &[String], opts: &Options) -> Result<Change> {
+type Launch = (String, Vec<String>);
+
+fn edit_json(path: &Path, fmt: Format, name: &str, cmd: &str, args: &[String], opts: &Options, known: Option<&[Launch]>) -> Result<Change> {
     let mut root = read_json(path)?;
     let key = if fmt == Format::VsCode { "servers" } else { "mcpServers" };
     let obj = root.as_object_mut().ok_or_else(|| anyhow!("{} is not a JSON object", path.display()))?;
     let servers = obj.entry(key).or_insert_with(|| Value::Object(Map::new()));
     let servers = servers.as_object_mut().ok_or_else(|| anyhow!("`{key}` is not an object"))?;
+    let existing = servers.get(name);
+    if let (Some(known), Some(old)) = (known, existing) {
+        if old.get("type").is_some_and(|t| t != "stdio")
+            || ["url", "serverUrl", "httpUrl", "transport"].iter().any(|k| old.get(k).is_some())
+            || !known.iter().any(|(c, a)| old.get("command") == Some(&json!(c)) && old.get("args") == Some(&json!(a)))
+        {
+            bail!("leaving unrecognized registration `{name}` unchanged");
+        }
+    }
     if opts.remove {
         if servers.remove(name).is_none() {
             return Ok(Change::Unchanged);
         }
     } else {
         let mut want = entry(fmt, cmd, args);
-        if let Some(existing) = servers.get(name).filter(|v| fmt == Format::ClaudeJson && v.is_object()) {
-            // An existing stdio entry may have its own environment settings.
-            // A different transport is not an old registration from this setup.
-            if existing.get("type").is_some_and(|t| t != "stdio") || existing.get("url").is_some() {
-                return Ok(Change::Unchanged);
-            }
-            want = existing.clone();
-            want["type"] = json!("stdio");
-            want["command"] = json!(cmd);
-            want["args"] = json!(args);
+        if let Some(old) = existing.filter(|_| known.is_some()) {
+            let mut merged = old.clone();
+            merged.as_object_mut().unwrap().extend(want.as_object().unwrap().clone());
+            want = merged;
         }
         if servers.get(name) == Some(&want) {
             return Ok(Change::Unchanged);
@@ -294,7 +310,7 @@ fn edit_json(path: &Path, fmt: Format, name: &str, cmd: &str, args: &[String], o
     Ok(Change::Wrote(if opts.remove { "removed from" } else { "wrote" }))
 }
 
-fn edit_codex(path: &Path, name: &str, cmd: &str, args: &[String], opts: &Options) -> Result<Change> {
+fn edit_codex(path: &Path, name: &str, cmd: &str, args: &[String], opts: &Options, known: Option<&[Launch]>) -> Result<Change> {
     use toml_edit::{value, Array, DocumentMut, Item, Table};
     let txt = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
     let mut doc: DocumentMut = txt.parse().map_err(|e| anyhow!("cannot parse {}: {e}", path.display()))?;
@@ -304,6 +320,21 @@ fn edit_codex(path: &Path, name: &str, cmd: &str, args: &[String], opts: &Option
         doc["mcp_servers"] = Item::Table(t);
     }
     let servers = doc["mcp_servers"].as_table_mut().ok_or_else(|| anyhow!("mcp_servers is not a table"))?;
+    if let (Some(known), Some(old)) = (known, servers.get(name)) {
+        let owned = old.as_table().is_some_and(|t| {
+            t.get("type").is_none_or(|v| v.as_str() == Some("stdio"))
+                && !t.contains_key("url") && !t.contains_key("transport")
+                && known.iter().any(|(c, a)| {
+                    t.get("command").and_then(Item::as_str) == Some(c)
+                        && t.get("args").and_then(Item::as_array).is_some_and(|items| {
+                            items.iter().map(|v| v.as_str()).eq(a.iter().map(|s| Some(s.as_str())))
+                        })
+                })
+        });
+        if !owned {
+            bail!("leaving unrecognized registration `{name}` unchanged");
+        }
+    }
     if opts.remove {
         if servers.remove(name).is_none() {
             return Ok(Change::Unchanged);
@@ -317,7 +348,7 @@ fn edit_codex(path: &Path, name: &str, cmd: &str, args: &[String], opts: &Option
         if same {
             return Ok(Change::Unchanged);
         }
-        let mut t = Table::new();
+        let mut t = servers.get(name).filter(|_| known.is_some()).and_then(Item::as_table).cloned().unwrap_or_default();
         t["command"] = value(cmd);
         t["args"] = value(args.iter().map(String::as_str).collect::<Array>());
         servers.insert(name, Item::Table(t));
@@ -563,8 +594,9 @@ mod tests {
         let claude = home.path().join("custom claude/.claude.json");
         let cursor = home.path().join(".cursor/mcp.json");
         let server = Server { name: "app".into(), package: "@example/app".into(), args: vec!["mcp".into()] };
+        let (npm, npm_args) = server.launch();
         let old = json!({"mcpServers": {
-            "app": {"type": "stdio", "command": "npx", "args": ["-y", "@example/app", "mcp"], "env": {"MODE": "local"}},
+            "app": {"type": "stdio", "command": npm, "args": npm_args, "env": {"MODE": "local"}},
             "other": {"type": "http", "url": "https://example.com/mcp"}
         }, "retained": true});
         write_json(&claude, &old).unwrap();
@@ -572,7 +604,7 @@ mod tests {
         let mut opts = Options { clients: Some(vec!["claude-code".into()]), dry_run: true, remove: false };
         let run = |opts: &Options| run_in(
             &server, opts, home.path(), home.path(), |bin| bin == "claude",
-            || { assert!(!opts.remove); ("uvx".into(), vec!["app".into(), "mcp".into()]) }, Some(&claude),
+            || launch::uvx(&server, "app", "app"), Some((&claude, ("app", Some("app")))),
         ).unwrap();
         assert_eq!(run(&opts), 1);
         assert_eq!(read_json(&claude).unwrap(), old);
@@ -595,6 +627,72 @@ mod tests {
         assert_eq!(read_json(&cursor).unwrap(), old);
     }
 
+    #[test]
+    fn legacy_replaces_by_name_but_detected_requires_owned_stdio_for_add_and_remove() {
+        let home = tempfile::tempdir().unwrap();
+        let claude = home.path().join(".claude.json");
+        let server = Server { name: "app".into(), package: "@example/app".into(), args: vec!["mcp".into()] };
+        let (cmd, args) = server.launch();
+        for old in [
+            json!({"type":"http", "command":cmd, "args":args}),
+            json!({"url":"https://example.org", "command":cmd, "args":args}),
+            json!({"command":"/elsewhere/app", "args":["mcp"]}),
+            json!({"command":"npx", "args":["-y","other","mcp"]}),
+            json!({"command":"uvx", "args":["--from","other","app","mcp"]}),
+            json!({"command":cmd, "args":["different"]}),
+            json!({"type":"stdio"}),
+        ] {
+            let mut original = json!({"mcpServers":{"app":old}});
+            original["mcpServers"]["app"]["env"] = json!({"MODE":"private"});
+            for remove in [false, true] {
+                let opts = Options { clients: Some(vec!["claude-code".into()]), remove, dry_run: false };
+                write_json(&claude, &original).unwrap();
+                let before = std::fs::read(&claude).unwrap();
+                let run = |detected| run_in(&server, &opts, home.path(), home.path(), |_| false,
+                    || server.launch(), detected).unwrap();
+                assert_eq!(run(Some((&claude, ("app", Some("example-app"))))), 0);
+                assert_eq!(std::fs::read(&claude).unwrap(), before);
+                assert_eq!(run(None), 1);
+                let expected = if remove { json!({}) } else { json!({"app":entry(Format::ClaudeJson, &cmd, &args)}) };
+                assert_eq!(read_json(&claude).unwrap()["mcpServers"], expected);
+            }
+        }
+    }
+
+    #[test]
+    fn detected_clients_preserve_foreign_entries_and_keep_owned_settings_on_migration() {
+        let home = tempfile::tempdir().unwrap();
+        let cursor = home.path().join(".cursor/mcp.json");
+        let codex = home.path().join(".codex/config.toml");
+        let server = Server { name: "app".into(), package: "@example/app".into(), args: vec!["mcp".into()] };
+        let run = |remove| {
+            let opts = Options { clients: Some(vec!["cursor".into(), "codex".into()]), remove, dry_run: false };
+            run_in(&server, &opts, home.path(), home.path(), |_| false, || server.launch(),
+                Some((home.path(), ("app", Some("example-app"))))).unwrap()
+        };
+        std::fs::create_dir(codex.parent().unwrap()).unwrap();
+        for package in ["other", "example-app"] {
+            let args = json!(["--from",package,"app","mcp"]);
+            let old = json!({"mcpServers":{"app":{"command":"uvx","args":args,"env":{"MODE":"local"}}}});
+            write_json(&cursor, &old).unwrap();
+            let text = format!("[mcp_servers.app]\ncommand='uvx'\nargs={args}\n[mcp_servers.app.env]\nMODE='local'\n");
+            std::fs::write(&codex, &text).unwrap();
+            if package == "other" {
+                assert_eq!(run(false), 0);
+                assert_eq!(run(true), 0);
+                assert_eq!(read_json(&cursor).unwrap(), old);
+                assert_eq!(std::fs::read_to_string(&codex).unwrap(), text);
+            } else {
+                assert_eq!(run(false), 2);
+                assert_eq!(run(false), 0);
+                assert_eq!(read_json(&cursor).unwrap()["mcpServers"]["app"]["env"]["MODE"], "local");
+                let doc = std::fs::read_to_string(&codex).unwrap().parse::<toml_edit::DocumentMut>().unwrap();
+                assert_eq!(doc["mcp_servers"]["app"]["env"]["MODE"].as_str(), Some("local"));
+                assert_eq!(run(true), 2);
+            }
+        }
+    }
+
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("mcp-kit-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
@@ -609,17 +707,17 @@ mod tests {
         let opts = Options::default();
         let json_path = d.join("mcp.json");
         std::fs::write(&json_path, r#"{"mcpServers":{"other":{"command":"x"}}}"#).unwrap();
-        assert!(matches!(edit_json(&json_path, Format::McpServers, "y", "npx", &args, &opts).unwrap(), Change::Wrote(_)));
-        assert_eq!(edit_json(&json_path, Format::McpServers, "y", "npx", &args, &opts).unwrap(), Change::Unchanged);
+        assert!(matches!(edit_json(&json_path, Format::McpServers, "y", "npx", &args, &opts, None).unwrap(), Change::Wrote(_)));
+        assert_eq!(edit_json(&json_path, Format::McpServers, "y", "npx", &args, &opts, None).unwrap(), Change::Unchanged);
         let v: Value = serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
         assert_eq!(v["mcpServers"]["other"]["command"], "x");
         let toml = d.join("config.toml");
         std::fs::write(&toml, "model = \"o3\"\n").unwrap();
-        assert!(matches!(edit_codex(&toml, "y", "npx", &args, &opts).unwrap(), Change::Wrote(_)));
-        assert_eq!(edit_codex(&toml, "y", "npx", &args, &opts).unwrap(), Change::Unchanged);
+        assert!(matches!(edit_codex(&toml, "y", "npx", &args, &opts, None).unwrap(), Change::Wrote(_)));
+        assert_eq!(edit_codex(&toml, "y", "npx", &args, &opts, None).unwrap(), Change::Unchanged);
         assert!(std::fs::read_to_string(&toml).unwrap().contains("model = \"o3\""));
         let remove = Options { remove: true, ..Default::default() };
-        assert!(matches!(edit_codex(&toml, "y", "npx", &args, &remove).unwrap(), Change::Wrote(_)));
+        assert!(matches!(edit_codex(&toml, "y", "npx", &args, &remove, None).unwrap(), Change::Wrote(_)));
         assert!(!std::fs::read_to_string(&toml).unwrap().contains("[mcp_servers.y]"));
     }
 

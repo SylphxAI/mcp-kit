@@ -99,6 +99,8 @@ For a CLI also distributed as a native binary or a Python wheel, call `setup::ru
 - A persistent installation registers an absolute executable path, so the editor does not need the setup shell's `PATH` or an active virtual environment.
 - A tool running from uv's cache registers `uvx`, not the cached executable. For different names, it uses `uvx --from sylphx-repomap repomap mcp`. Make `uvx` available on the client's `PATH`.
 - npm installations still register `npx -y <package> <args…>` (through `cmd /c` on Windows). `Server::launch` and `setup::run` retain the npm default for existing callers.
+`run_detected` updates or removes only a matching stdio command and argument list (the selected executable, the npm launch, or the specified uvx launch). It keeps settings such as `env` during migration. If a name conflicts, check the existing entry manually, including after moving a binary. A PATH shortcut must resolve to the running executable.
+
 
 Supported clients:
 
