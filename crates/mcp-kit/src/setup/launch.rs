@@ -108,6 +108,17 @@ fn matches_binary(exe: &Path, binary: &str) -> bool {
     })
 }
 
+pub(super) fn uvx(server: &Server, binary: &str, package: &str) -> (String, Vec<String>) {
+    let mut args = if package == binary {
+        vec![]
+    } else {
+        vec!["--from".into(), package.into()]
+    };
+    args.push(binary.into());
+    args.extend(server.args.iter().cloned());
+    ("uvx".into(), args)
+}
+
 pub(super) fn detect(
     server: &Server,
     binary: &str,
@@ -128,30 +139,26 @@ pub(super) fn detect(
     }
     if source == Origin::UvCache || target == Origin::UvCache {
         if let Some(package) = pypi_package {
-            let mut args = if package == binary {
-                vec![]
-            } else {
-                vec!["--from".into(), package.into()]
-            };
-            args.push(binary.into());
-            args.extend(server.args.iter().cloned());
-            return ("uvx".into(), args);
+            return uvx(server, binary, package);
         }
         return server.launch();
     }
 
-    let current = exe.filter(|p| p.is_absolute() && matches_binary(p, binary));
+    let Some(target_exe) = resolved.filter(|_| exe.is_some_and(Path::is_absolute)) else {
+        return server.launch();
+    };
+    let current = exe.filter(|p| matches_binary(p, binary) && native_executable(p));
     let installed = candidates(binary, path).find_map(|p| {
         // Preserve stable symlinks (e.g. Homebrew's bin rather than a versioned
         // Cellar path), but only if they point to the same executable.
-        let p = std::path::absolute(p).ok()?;
+        if !p.is_absolute() {
+            return None;
+        }
         if !native_executable(&p) || origin(&p, cache) != Origin::Native {
             return None;
         }
         let target = p.canonicalize().ok()?;
-        (origin(&target, cache) == Origin::Native
-            && (current.is_none() || Some(&target) == resolved.as_ref()))
-        .then_some(p)
+        (origin(&target, cache) == Origin::Native && target == target_exe).then_some(p)
     });
 
     // Clients started outside the shell may not inherit its PATH (especially
@@ -368,7 +375,7 @@ mod tests {
     }
 
     #[test]
-    fn path_selection_skips_transient_and_missing_entries() {
+    fn path_alone_cannot_identify_the_running_program() {
         let temp = tempfile::tempdir().unwrap();
         let uv = file(temp.path(), "uv/archive-v0/x/bin");
         let npm = file(temp.path(), "npm-cache/bin");
@@ -381,9 +388,36 @@ mod tests {
             npm.parent().unwrap().into(),
             native.parent().unwrap().into(),
         ];
-        assert_eq!(
-            detect(&server(), "app", None, None, &dirs, None),
-            (native.to_str().unwrap().to_owned(), server().args)
-        );
+        let renamed = file(temp.path(), "renamed")
+            .with_file_name(format!("other{}", std::env::consts::EXE_SUFFIX));
+        std::fs::copy(&native, &renamed).unwrap();
+        for exe in [
+            None,
+            Some(renamed.as_path()),
+            Some(Path::new("app")),
+            Some(temp.path()),
+        ] {
+            assert_eq!(
+                detect(&server(), "app", None, exe, &dirs, None),
+                server().launch()
+            );
+        }
+        #[cfg(unix)]
+        {
+            let alias = temp.path().join("app");
+            std::os::unix::fs::symlink(&renamed, &alias).unwrap();
+            assert_eq!(
+                detect(
+                    &server(),
+                    "app",
+                    None,
+                    Some(&renamed),
+                    &[temp.path().into()],
+                    None
+                )
+                .0,
+                alias.to_str().unwrap()
+            );
+        }
     }
 }
