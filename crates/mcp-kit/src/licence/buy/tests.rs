@@ -286,6 +286,7 @@ fn public_create_redeem_first_valid_activation_and_headers() {
         .headers
         .contains("authorization: bearer sylphx_pk_test_public"));
     assert!(seen[0].headers.contains("idempotency-key: mcp-checkout-"));
+    assert!(seen[0].body.get("currency_code").is_none());
     assert_eq!(seen[0].body["product"], "demo_seat_year");
     assert_eq!(seen[0].body["price"], "seat");
     assert_eq!(seen[0].body["quantity"], 15);
@@ -504,6 +505,32 @@ fn redemption_transport_error_retries_without_exposing_secrets() {
 }
 
 #[test]
+fn currency_is_part_of_the_pending_request() {
+    let f = fake(vec![
+        create(),
+        reason("purchase_pending"),
+        reason("checkout_expired"),
+    ]);
+    let c = config(&f.base);
+    let h = Harness::new();
+    assert_eq!(h.buy(&c, &["--currency", "jPy"], Duration::ZERO).code, 4);
+    assert_eq!(f.seen.lock().unwrap()[0].body["currency_code"], "JPY");
+    let original = std::fs::read(h.pending()).unwrap();
+    for args in [&["--currency", "USD"][..], &[]] {
+        let r = h.buy(&c, args, LONG);
+        assert_eq!(r.code, 1);
+        assert!(r.err.contains("conflicting pending"));
+        assert!(r.opened.is_empty());
+        assert_eq!(std::fs::read(h.pending()).unwrap(), original);
+    }
+    assert_eq!(f.seen.lock().unwrap().len(), 2);
+    assert_eq!(h.buy(&c, &["--currency", "JPY"], LONG).code, 3);
+    let seen = f.seen.lock().unwrap();
+    assert_eq!(seen.len(), 3);
+    assert!(seen[2].route.contains(":redeem"));
+}
+
+#[test]
 fn conflicting_pending_request_or_rotated_key_never_creates_another_order() {
     let f = fake(vec![create(), reason("purchase_pending")]);
     let c = config(&f.base);
@@ -511,6 +538,7 @@ fn conflicting_pending_request_or_rotated_key_never_creates_another_order() {
     assert_eq!(h.buy(&c, &[], Duration::ZERO).code, 4);
     for extra in [
         vec!["--qty", "2"],
+        vec!["--currency", "JPY"],
         vec!["--email", "other@example.com"],
         vec!["--pack", "five"],
     ] {
@@ -697,6 +725,10 @@ fn parses_arguments_and_pack_quantity_semantics() {
         vec!["--pack"],
         vec!["--email"],
         vec!["--nope"],
+        vec!["--currency"],
+        vec!["--currency", "US"],
+        vec!["--currency", "US1"],
+        vec!["--currency", "USD", "--currency", "JPY"],
     ] {
         assert!(args(&bad).is_err());
     }
