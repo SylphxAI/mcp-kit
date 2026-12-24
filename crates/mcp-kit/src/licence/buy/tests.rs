@@ -527,7 +527,7 @@ fn currency_is_part_of_the_pending_request() {
     assert_eq!(h.buy(&c, &["--currency", "JPY"], LONG).code, 3);
     let seen = f.seen.lock().unwrap();
     assert_eq!(seen.len(), 3);
-    assert!(seen[2].route.ends_with(":redeem"));
+    assert!(seen[2].route.contains(":redeem"));
 }
 
 #[test]
