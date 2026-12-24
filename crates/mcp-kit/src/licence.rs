@@ -278,7 +278,7 @@ pub fn run_cli(policy: &LicencePolicy, arguments: &[String]) -> i32 {
     dispatch_cli(policy, None, arguments)
 }
 
-/// Like [`run_cli`], with public Money checkout for `buy [--pack <id>] [--qty <n>]
+/// Like [`run_cli`], with public Money checkout for `buy [--pack <id>] [--qty <n>] [--currency <code>]
 /// [--email <address>] [--accept-terms] [--no-browser] [--json]`.
 /// Noninteractive/JSON purchases require explicit email and consent. Pending
 /// purchases resume from a private file beside the licence; conflicting orders
@@ -317,7 +317,7 @@ fn dispatch_cli(
         },
         Some("buy") => buy::run(policy, checkout, &arguments[1..]),
         _ => {
-            eprintln!("usage: licence status | licence activate <token> | licence buy [--pack <id>] [--qty <n>] [--email <address>] [--accept-terms] [--no-browser] [--json]");
+            eprintln!("usage: licence status | licence activate <token> | licence buy [--pack <id>] [--qty <n>] [--currency <code>] [--email <address>] [--accept-terms] [--no-browser] [--json]");
             2
         }
     }

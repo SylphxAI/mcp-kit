@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.21
+
+- `licence buy --currency <code>` asks Money for the selected billing currency. Omitting the flag keeps the original request and pending purchases unchanged.
+
 ## 0.8.20
 
 - Check the running executable before saving a PATH entry. Detected setup leaves unrelated registrations alone when adding or removing a server. Restore npm setup’s original Claude JSON behavior.

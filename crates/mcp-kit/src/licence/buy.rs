@@ -11,7 +11,7 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: licence buy [--pack <id>] [--qty <n>] [--email <address>] [--accept-terms] [--no-browser] [--json]";
+const USAGE: &str = "usage: licence buy [--pack <id>] [--qty <n>] [--currency <code>] [--email <address>] [--accept-terms] [--no-browser] [--json]";
 const WAIT: Duration = Duration::from_secs(30 * 60);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_BODY: u64 = 1 << 20;
@@ -22,6 +22,7 @@ const CREATE_REPLAY_WINDOW_MS: i64 = 23 * 60 * 60 * 1000;
 struct Opts {
     pack: Option<String>,
     qty: Option<u32>,
+    currency: Option<String>,
     email: Option<String>,
     accept_terms: bool,
     no_browser: bool,
@@ -43,6 +44,16 @@ fn parse(args: &[String]) -> Result<Opts, String> {
                         .ok_or("--pack needs a pack id")?
                         .clone(),
                 )
+            }
+            "--currency" => {
+                if opts.currency.is_some() {
+                    return Err("specify --currency only once".into());
+                }
+                let code = it
+                    .next()
+                    .filter(|s| s.len() == 3 && s.bytes().all(|b| b.is_ascii_alphabetic()))
+                    .ok_or("--currency needs a three-letter currency code")?;
+                opts.currency = Some(code.to_ascii_uppercase());
             }
             "--email" => {
                 opts.email = Some(
@@ -255,9 +266,13 @@ fn request(checkout: &MoneyCheckout, opts: &Opts, env: &mut Env) -> Result<Strin
             return Err("explicit consent is required; use --accept-terms only after reading the storefront terms".into());
         }
     }
-    Ok(json!({"product":checkout.product, "price":price, "quantity":quantity, "buyer_email":email,
+    let mut body = json!({"product":checkout.product, "price":price, "quantity":quantity, "buyer_email":email,
         "consent":{"terms_accepted":true,"terms_version":checkout.consent_version,"terms_text":checkout.consent_text},
-        "success_url":checkout.success_url,"cancel_url":checkout.cancel_url}).to_string())
+        "success_url":checkout.success_url,"cancel_url":checkout.cancel_url});
+    if let Some(code) = &opts.currency {
+        body["currency_code"] = json!(code);
+    }
+    Ok(body.to_string())
 }
 
 fn valid_session(session: &Session) -> bool {
