@@ -1,3 +1,5 @@
+version = "2"
+
 [ci]
 standard = "5-gate"
 classes = ["release", "deep_verify"]
