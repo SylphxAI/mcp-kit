@@ -3,6 +3,7 @@
 import base64
 import csv
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.error
 import zipfile
@@ -356,39 +358,61 @@ class ArchiveTest(unittest.TestCase):
 
 
 class VerifyTest(unittest.TestCase):
+    def serve_pypi(self, replies):
+        seen = []
+        queue = list(replies)
+
+        class PyPIHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen.append((self.path, self.headers.get("Cache-Control")))
+                status, body = queue.pop(0) if len(queue) > 1 else queue[0]
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), PyPIHandler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        return f"http://127.0.0.1:{server.server_port}", seen
+
     def test_passes_after_propagation_and_retryable_error(self):
-        error = urllib.error.HTTPError("https://pypi.org", 503, "temporarily unavailable", {}, None)
-        with patch.object(wheels.urllib.request, "urlopen", side_effect=[
-            registry([wheel_entry(LINUX_X64)]), error, registry([wheel_entry(name) for name in EXPECTED])
-        ]) as probe, patch.object(wheels.time, "sleep") as sleep:
-            wheels.verify_pypi(NAME, VERSION)
-        self.assertEqual(probe.call_count, 3)
-        self.assertEqual([call.args[0] for call in sleep.call_args_list], [5, 10])
+        pypi_url, seen = self.serve_pypi([
+            (200, json.dumps({"releases": {VERSION: [wheel_entry(LINUX_X64)]}}).encode()),
+            (503, b"temporarily unavailable"),
+            (200, json.dumps({"releases": {VERSION: [wheel_entry(name) for name in EXPECTED]}}).encode()),
+        ])
+        wheels.verify_pypi(NAME, VERSION, pypi_url=pypi_url, delays=(0, 0, 0))
+        self.assertEqual(seen, [(f"/pypi/{NAME}/json", "no-cache")] * 3)
 
     def test_fails_after_bounded_wait_when_yanked(self):
         files = [wheel_entry(name, yanked=name == LINUX_X64) for name in EXPECTED]
-        with patch.object(wheels.urllib.request, "urlopen", side_effect=lambda *a, **k: registry(files)) as probe, \
-             patch.object(wheels.time, "sleep"), self.assertRaisesRegex(ValueError, "missing or yanked.*x86_64"):
-            wheels.verify_pypi(NAME, VERSION)
-        self.assertEqual(probe.call_count, 5)
+        pypi_url, seen = self.serve_pypi([(200, json.dumps({"releases": {VERSION: files}}).encode())])
+        with self.assertRaisesRegex(ValueError, "missing or yanked.*x86_64"):
+            wheels.verify_pypi(NAME, VERSION, pypi_url=pypi_url, delays=(0, 0, 0, 0, 0))
+        self.assertEqual(len(seen), 5)
 
     def test_extra_wheel_rejects_even_a_complete_set(self):
         entries = [wheel_entry(filename) for filename in EXPECTED]
         extra = wheel_entry("sample-1.2.3-py3-none-win_arm64.whl", yanked=True)
         for entry in (extra, dict(extra, packagetype="sdist")):
-            with self.subTest(entry=entry), \
-                 patch.object(wheels.urllib.request, "urlopen", return_value=registry([*entries, entry])), \
-                 patch.object(wheels.time, "sleep") as sleep, \
-                 self.assertRaisesRegex(ValueError, "unexpected PyPI wheel: .*win_arm64"):
-                wheels.verify_pypi(NAME, VERSION)
-            sleep.assert_not_called()
+            pypi_url, seen = self.serve_pypi([(200, json.dumps({"releases": {VERSION: [*entries, entry]}}).encode())])
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "unexpected PyPI wheel: .*win_arm64"):
+                wheels.verify_pypi(NAME, VERSION, pypi_url=pypi_url, delays=(0, 0))
+            self.assertEqual(len(seen), 1)
 
     def test_malformed_registry_wheel_fails_immediately(self):
         entry = wheel_entry(LINUX_X64) | {"digests": {"sha256": "invalid"}}
-        with patch.object(wheels.urllib.request, "urlopen", return_value=registry([entry])), \
-             patch.object(wheels.time, "sleep") as sleep, self.assertRaisesRegex(ValueError, "invalid PyPI wheel entry"):
-            wheels.verify_pypi(NAME, VERSION)
-        sleep.assert_not_called()
+        pypi_url, seen = self.serve_pypi([(200, json.dumps({"releases": {VERSION: [entry]}}).encode())])
+        with self.assertRaisesRegex(ValueError, "invalid PyPI wheel entry"):
+            wheels.verify_pypi(NAME, VERSION, pypi_url=pypi_url, delays=(0, 0))
+        self.assertEqual(len(seen), 1)
 
     def test_verify_outputs_version_with_default_or_aliased_distribution(self):
         for alias, dist, prefix in ((None, "sample", "sample"), ("vendor-sample", "vendor-sample", "vendor_sample")):
