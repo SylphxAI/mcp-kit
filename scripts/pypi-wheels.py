@@ -68,12 +68,17 @@ def wheel_name(name, version, tag):
     return f"{wheel_stem(name, version)}-py3-none-{tag}.whl"
 
 
-def pypi_state(name, version):
+PYPI_ORIGIN = "https://pypi.org"
+
+
+def pypi_state(name, version, *, pypi_url=PYPI_ORIGIN):
     """Check the exact version’s wheel set and return missing and yanked filenames."""
     expected = {wheel_name(name, version, tag) for tag in PLATFORMS.values()}
     missing = expected.copy()
     yanked = set()
-    request = urllib.request.Request(f"https://pypi.org/pypi/{name}/json", headers={"Cache-Control": "no-cache"})
+    request = urllib.request.Request(
+        f"{pypi_url.rstrip('/')}/pypi/{name}/json", headers={"Cache-Control": "no-cache"}
+    )
     try:
         with urllib.request.urlopen(request, timeout=15) as response:
             files = json.load(response)["releases"].get(version, [])
@@ -102,13 +107,13 @@ def pypi_state(name, version):
     return missing, yanked
 
 
-def verify_pypi(name, version):
+def verify_pypi(name, version, *, pypi_url=PYPI_ORIGIN, delays=VERIFY_DELAYS):
     problem = ""
-    for delay in VERIFY_DELAYS:
+    for delay in delays:
         if delay:
             time.sleep(delay)
         try:
-            missing, _ = pypi_state(name, version)
+            missing, _ = pypi_state(name, version, pypi_url=pypi_url)
         except urllib.error.HTTPError as error:
             if error.code != 429 and not 500 <= error.code < 600:
                 raise
