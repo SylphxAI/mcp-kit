@@ -109,8 +109,8 @@ fn signed(seed: u8, payload: &str) -> String {
     let key = SigningKey::from_bytes(&[seed; 32]);
     format!(
         "{}.{}",
-        URL_SAFE_NO_PAD.encode(payload),
-        URL_SAFE_NO_PAD.encode(key.sign(payload.as_bytes()).to_bytes())
+        crate::b64url::encode(payload.as_bytes()),
+        crate::b64url::encode(&key.sign(payload.as_bytes()).to_bytes())
     )
 }
 
@@ -176,7 +176,7 @@ impl Harness {
         answers: Option<Vec<&str>>,
     ) -> Run {
         let public =
-            URL_SAFE_NO_PAD.encode(SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
+            crate::b64url::encode(&SigningKey::from_bytes(&[1; 32]).verifying_key().to_bytes());
         let keys = [public.as_str()];
         let policy = LicencePolicy {
             product: "demo",

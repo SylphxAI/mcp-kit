@@ -13,8 +13,6 @@
 //! `licence status | activate <token>` subcommand. [`run_money_cli`] also buys
 //! through public Money checkout, configured from the product's storefront.
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -133,18 +131,15 @@ impl LicencePolicy<'_> {
             .trim()
             .split_once('.')
             .ok_or(LicenceError::Malformed)?;
-        let payload = URL_SAFE_NO_PAD
-            .decode(payload_b64)
+        let payload = crate::b64url::decode(payload_b64)
             .map_err(|_| LicenceError::Malformed)?;
-        let sig = URL_SAFE_NO_PAD
-            .decode(sig_b64)
+        let sig = crate::b64url::decode(sig_b64)
             .map_err(|_| LicenceError::Malformed)?;
         let signature = Signature::from_slice(&sig).map_err(|_| LicenceError::Malformed)?;
         let licence: Licence =
             serde_json::from_slice(&payload).map_err(|_| LicenceError::Malformed)?;
         let verified = self.public_keys.iter().any(|key| {
-            URL_SAFE_NO_PAD
-                .decode(key)
+            crate::b64url::decode(key)
                 .ok()
                 .and_then(|raw| <[u8; 32]>::try_from(raw).ok())
                 .and_then(|raw| VerifyingKey::from_bytes(&raw).ok())
@@ -397,14 +392,14 @@ mod tests {
         SigningKey::from_bytes(&[seed; 32])
     }
     fn public(key: &SigningKey) -> String {
-        URL_SAFE_NO_PAD.encode(key.verifying_key().to_bytes())
+        crate::b64url::encode(&key.verifying_key().to_bytes())
     }
     fn token(key: &SigningKey, payload: &str) -> String {
         let sig = key.sign(payload.as_bytes());
         format!(
             "{}.{}",
-            URL_SAFE_NO_PAD.encode(payload),
-            URL_SAFE_NO_PAD.encode(sig.to_bytes())
+            crate::b64url::encode(payload.as_bytes()),
+            crate::b64url::encode(&sig.to_bytes())
         )
     }
     fn policy<'a>(keys: &'a [&'a str]) -> LicencePolicy<'a> {
@@ -450,7 +445,7 @@ mod tests {
         let sig = token(&k, PRO).split_once('.').unwrap().1.to_string();
         let forged = format!(
             "{}.{sig}",
-            URL_SAFE_NO_PAD.encode(r#"{"plan":"pro","issuedAt":1}"#)
+            crate::b64url::encode(br#"{"plan":"pro","issuedAt":1}"#)
         );
         assert_eq!(
             policy(&keys).verify(&forged),

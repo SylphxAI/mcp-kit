@@ -4,8 +4,6 @@
 use super::checkout::safe_url;
 use super::pending::{Pending, Session, Store};
 use super::{activate_at, now_ms, status_report, LicencePolicy, MoneyCheckout};
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::Engine;
 use serde_json::{json, Value};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
@@ -376,7 +374,7 @@ fn flow(
                 endpoint,
                 publishable_key: checkout.publishable_key.clone(),
                 body,
-                idempotency_key: format!("mcp-checkout-{}", URL_SAFE_NO_PAD.encode(random)),
+                idempotency_key: format!("mcp-checkout-{}", crate::b64url::encode(&random)),
                 create_attempted: false,
                 session: None,
             };

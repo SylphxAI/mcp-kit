@@ -21,10 +21,8 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "time", "io-std"], optional = true }
 toml_edit = { version = "0.23", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
-sha2 = { version = "0.10", optional = true }
 unicode-normalization = { version = "0.1", optional = true }
 ureq = { version = "3", optional = true }
-base64 = { version = "0.22", optional = true }
 # Require the fixed curve25519-dalek release in downstream lockfiles too.
 curve25519-dalek = { version = "5.1.0", default-features = false, optional = true }
 ed25519-dalek = { version = "3", optional = true }
@@ -42,10 +40,10 @@ server = ["dep:rmcp", "dep:tokio"]
 # Registering the server with MCP clients (`mcp_kit::setup`).
 setup = ["dep:toml_edit"]
 # Local embeddings with a static model2vec model (`mcp_kit::embed`).
-embed = ["dep:serde", "dep:sha2", "dep:unicode-normalization", "dep:ureq"]
+embed = ["dep:serde", "dep:unicode-normalization", "dep:ureq"]
 
 # Offline-verified Ed25519 licence tokens for a Pro tier (`mcp_kit::licence`).
-licence = ["dep:base64", "dep:curve25519-dalek", "dep:ed25519-dalek", "dep:serde", "dep:ureq", "dep:toml_edit", "dep:fs2", "dep:getrandom", "dep:tempfile", "dep:url"]
+licence = ["dep:curve25519-dalek", "dep:ed25519-dalek", "dep:serde", "dep:ureq", "dep:toml_edit", "dep:fs2", "dep:getrandom", "dep:tempfile", "dep:url"]
 
 # The same server over Streamable HTTP as an OAuth resource server: RFC 9728
 # metadata and an audience-bound JWT bearer check (`mcp_kit::remote`).
