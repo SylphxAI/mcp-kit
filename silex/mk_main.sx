@@ -1,0 +1,142 @@
+// mcp-kit/silex/mk_main.sx — Dual-mode pure-Silex MCP server (`stdio` and `http`).
+// Zero Rust, zero C, zero libc, zero asm, zero oc_str_*, zero copy-pasted stdlib.
+
+fn mm_load_cfg(ar: u64) {
+    let vl = ar + ST_SCRATCH + 4800; let nb = ar + ST_SCRATCH + 4808;
+    let mut port: u64 = 8080;
+    let pp = mk_getenv(ar, "PORT".as_bytes(), vl);
+    if pp != 0 && mk_parse_u64(pp, sx_mem_load_u64(vl), nb) == 1 {
+        let p = sx_mem_load_u64(nb); if p > 0 && p <= 65535 { port = p; }
+    }
+    let _ = sx_mem_store_u64(ar + ST_PORT, port);
+    let mut res_p = mk_getenv(ar, "MCP_RESOURCE".as_bytes(), vl); let mut res_l = sx_mem_load_u64(vl);
+    if res_p == 0 || res_l == 0 {
+        let b = ar + ST_SCRATCH + 4864; res_l = mk_copy_s(b, "https://mcp.example.com/mcp".as_bytes()); res_p = b;
+    }
+    let _ = sx_mem_store_u64(ar + ST_RES_P, res_p); let _ = sx_mem_store_u64(ar + ST_RES_L, res_l);
+    let mut path_p = mk_getenv(ar, "MCP_PATH".as_bytes(), vl); let mut path_l = sx_mem_load_u64(vl);
+    if path_p == 0 || path_l == 0 {
+        let b = ar + ST_SCRATCH + 5120; path_l = mk_copy_s(b, "/mcp".as_bytes()); path_p = b;
+    }
+    let _ = sx_mem_store_u64(ar + ST_PATH_P, path_p); let _ = sx_mem_store_u64(ar + ST_PATH_L, path_l);
+    let mut iss_p = mk_getenv(ar, "MCP_ISSUER".as_bytes(), vl); let mut iss_l = sx_mem_load_u64(vl);
+    if iss_p == 0 || iss_l == 0 {
+        let b = ar + ST_SCRATCH + 5248; iss_l = mk_copy_s(b, "https://auth.example.com".as_bytes()); iss_p = b;
+    }
+    let _ = sx_mem_store_u64(ar + ST_ISS_P, iss_p); let _ = sx_mem_store_u64(ar + ST_ISS_L, iss_l);
+    let sp = mk_getenv(ar, "MCP_SCOPES".as_bytes(), vl);
+    let _ = sx_mem_store_u64(ar + ST_SCOPES_P, sp); let _ = sx_mem_store_u64(ar + ST_SCOPES_L, sx_mem_load_u64(vl));
+    let rp = mk_getenv(ar, "MCP_REQUIRED_SCOPES".as_bytes(), vl);
+    let _ = sx_mem_store_u64(ar + ST_REQ_SC_P, rp); let _ = sx_mem_store_u64(ar + ST_REQ_SC_L, sx_mem_load_u64(vl));
+    let mut rev_p = mk_getenv(ar, "SYLPHX_GIT_COMMIT_SHA".as_bytes(), vl); let mut rev_l = sx_mem_load_u64(vl);
+    if rev_p == 0 || rev_l == 0 {
+        let b = ar + ST_SCRATCH + 5504; rev_l = mk_copy_s(b, "unknown".as_bytes()); rev_p = b;
+    }
+    let _ = sx_mem_store_u64(ar + ST_REV_P, rev_p); let _ = sx_mem_store_u64(ar + ST_REV_L, rev_l);
+    let dp = mk_getenv(ar, "MCP_ALLOW_INSECURE_UNVERIFIED_DEV".as_bytes(), vl);
+    let _ = sx_mem_store_u64(ar + ST_INSEC_DEV, if dp != 0 && mk_eq_s(dp, sx_mem_load_u64(vl), "1".as_bytes()) == 1 { 1 } else { 0 });
+    // Build RFC 9728 metadata_url: <origin>/.well-known/oauth-protected-resource<path>
+    let mb = ar + ST_SCRATCH + 5632; let mw = ar + ST_SCRATCH + 6144; wb_init(mw, mb, 512);
+    let sep = mk_find_b(res_p, res_l, 58); // ':'
+    let mut orig_end = res_l;
+    if sep != MK_NEG1 && sep + 3 < res_l {
+        let sl = mk_find_b(res_p + sep + 3, res_l - sep - 3, 47);
+        if sl != MK_NEG1 { orig_end = sep + 3 + sl; }
+    }
+    wb_mem(mw, res_p, orig_end);
+    wb_s(mw, "/.well-known/oauth-protected-resource".as_bytes());
+    if mk_eq_s(path_p, path_l, "/".as_bytes()) == 0 { wb_mem(mw, path_p, path_l); }
+    let _ = sx_mem_store_u64(ar + ST_META_P, wb_ptr(mw)); let _ = sx_mem_store_u64(ar + ST_META_L, wb_len(mw));
+}
+
+fn mm_healthcheck(ar: u64) -> u64 {
+    let port = sx_mem_load_u64(ar + ST_PORT);
+    let fd = sys_socket(MK_AF_INET, MK_SOCK_STREAM | MK_SOCK_CLOEXEC, 0);
+    if sys_is_err(fd) { return 1; }
+    let sa = ar + ST_SCRATCH + 6200; mk_pack_sa(sa, 2130706433, port);
+    if sys_is_err(sx_syscall6(SYS_NR_CONNECT, fd, sa, 16, 0, 0, 0)) { let _ = sys_close(fd); return 1; }
+    let rb = ar + ST_SCRATCH + 6240;
+    let rn = mk_copy_s(rb, "GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n".as_bytes());
+    if mk_write_all(fd, rb, rn) == 0 { let _ = sys_close(fd); return 1; }
+    let rx = ar + MK_REQ_OFF; let mut tot: u64 = 0; let mut done: u64 = 0;
+    while done == 0 && tot < 4096 {
+        if mk_poll_fd(ar, fd, 2000) == 0 { done = 1; }
+        else { let rc = sys_read(fd, rx + tot, 4096 - tot); if sys_is_err(rc) || rc == 0 { done = 1; } else { tot = tot + rc; } }
+    }
+    let _ = sys_close(fd);
+    if mk_starts_s(rx, tot, "HTTP/1.1 200".as_bytes()) == 1 { 0 } else { 1 }
+}
+
+fn mm_run_stdio(ar: u64) -> u64 {
+    let rx = ar + MK_REQ_OFF; let bw = ar + ST_SCRATCH + 6400;
+    let mut rlen: u64 = 0; let mut eof: u64 = 0;
+    while eof == 0 {
+        let nl = mk_find_b(rx, rlen, 10);
+        if nl != MK_NEG1 {
+            let el = if nl > 0 && mk_ld_u8(rx + nl - 1) == 13 { nl - 1 } else { nl };
+            if el > 0 {
+                wb_init(bw, ar + MK_BODY_OFF, MK_BODY_CAP);
+                if mm_handle_one(ar, rx, el, bw) == 1 {
+                    wb_b(bw, 10);
+                    let _ = mk_write_all(1, wb_ptr(bw), wb_len(bw));
+                }
+            }
+            let rem = rlen - nl - 1;
+            if rem > 0 { mk_copy(rx, rx + nl + 1, rem); }
+            rlen = rem;
+        } else {
+            if rlen >= MK_REQ_CAP { return 1; }
+            let rc = sys_read(0, rx + rlen, MK_REQ_CAP - rlen);
+            if sys_is_err(rc) { if sys_errno(rc) != SYS_EINTR { eof = 1; } }
+            else if rc == 0 { eof = 1; } else { rlen = rlen + rc; }
+        }
+    }
+    0
+}
+
+fn mm_serve_conn(ar: u64, fd: u64) {
+    let rx = ar + MK_REQ_OFF; let mut keep: u64 = 1; let mut reqs: u64 = 0;
+    while keep == 1 && reqs < 128 {
+        if mk_poll_fd(ar, fd, 5000) == 0 { keep = 0; }
+        else {
+            let mut rlen: u64 = 0; let mut st: u64 = 0;
+            while st == 0 && rlen < MK_REQ_CAP {
+                let rc = sys_read(fd, rx + rlen, MK_REQ_CAP - rlen);
+                if sys_is_err(rc) || rc == 0 { st = 2; }
+                else {
+                    rlen = rlen + rc;
+                    st = mm_handle_http(ar, fd, rx, rlen);
+                    if st == 0 && mk_poll_fd(ar, fd, 2000) == 0 { st = 2; }
+                }
+            }
+            if st == 1 { reqs = reqs + 1; } else { keep = 0; }
+        }
+    }
+    let _ = sys_close(fd);
+}
+
+fn main() -> u64 {
+    let ar = mk_arena_init(); if ar == 0 { return 71; }
+    mk_load_proc(ar); mm_load_cfg(ar);
+    if mk_has_arg(ar, "--help".as_bytes()) == 1 || mk_has_arg(ar, "-h".as_bytes()) == 1
+        || mk_has_arg(ar, "--version".as_bytes()) == 1 || mk_has_arg(ar, "-V".as_bytes()) == 1
+    {
+        let bw = ar + ST_SCRATCH + 6500; wb_init(bw, ar + MK_BODY_OFF, 2048);
+        wb_s(bw, "mcp-kit-sx 0.1.0 (rev ".as_bytes());
+        wb_mem(bw, sx_mem_load_u64(ar + ST_REV_P), sx_mem_load_u64(ar + ST_REV_L));
+        wb_s(bw, ")\nUsage: mcp-kit-sx [stdio|http|healthcheck]\n".as_bytes());
+        let _ = mk_write_all(1, wb_ptr(bw), wb_len(bw)); return 0;
+    }
+    if mk_has_arg(ar, "healthcheck".as_bytes()) == 1 { return mm_healthcheck(ar); }
+    if mk_has_arg(ar, "stdio".as_bytes()) == 1 { return mm_run_stdio(ar); }
+    let sfd = mk_setup_signals(ar);
+    let lfd = mk_tcp_listen(ar, 0, sx_mem_load_u64(ar + ST_PORT));
+    if lfd == MK_NEG1 { return 71; }
+    let mut drain: u64 = 0;
+    while drain == 0 {
+        let ev = mk_poll_listen(ar, lfd, sfd, 500);
+        if ev == 2 { drain = 1; }
+        else if ev == 1 { let cfd = mk_accept(ar, lfd); if cfd != MK_NEG1 { mm_serve_conn(ar, cfd); } }
+    }
+    let _ = sys_close(lfd); if sfd != MK_NEG1 { let _ = sys_close(sfd); } 0
+}

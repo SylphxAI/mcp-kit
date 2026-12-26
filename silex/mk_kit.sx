@@ -1,0 +1,158 @@
+// mcp-kit/silex/mk_kit.sx — Pure-Silex runtime equivalents of mcp-kit crates/mcp-kit/src/{b64url,roots,search}.rs
+// reusing exact rules from kit_policy.sx (strict base64url pad bits, file:// URI decoding, camel/snake identifier split).
+
+fn mk_b64u_val(b: u64) -> u64 {
+    if b >= 65 && b <= 90 { return b - 65; }
+    if b >= 97 && b <= 122 { return b - 97 + 26; }
+    if b >= 48 && b <= 57 { return b - 48 + 52; }
+    if b == 45 { return 62; }
+    if b == 95 { return 63; }
+    64
+}
+
+fn mk_b64u_enc(src: u64, slen: u64, dst: u64, cap: u64) -> u64 {
+    let alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_".as_bytes();
+    let mut i: u64 = 0; let mut o: u64 = 0;
+    while i < slen && o + 4 <= cap {
+        let b0 = mk_ld_u8(src + i);
+        let b1 = if i + 1 < slen { mk_ld_u8(src + i + 1) } else { 0 };
+        let b2 = if i + 2 < slen { mk_ld_u8(src + i + 2) } else { 0 };
+        let v = (b0 << 16) | (b1 << 8) | b2;
+        mk_st_u8(dst + o, alpha[(v >> 18) & 63] as u64); o = o + 1;
+        mk_st_u8(dst + o, alpha[(v >> 12) & 63] as u64); o = o + 1;
+        if i + 1 < slen { mk_st_u8(dst + o, alpha[(v >> 6) & 63] as u64); o = o + 1; }
+        if i + 2 < slen { mk_st_u8(dst + o, alpha[v & 63] as u64); o = o + 1; }
+        i = i + 3;
+    }
+    o
+}
+
+// Strict RFC 4648 base64url no-pad decode (rejects len%4==1 and non-zero trailing pad bits).
+fn mk_b64u_dec(src: u64, slen: u64, dst: u64, cap: u64) -> u64 {
+    let rem = slen & 3;
+    if rem == 1 { return MK_NEG1; }
+    let mut i: u64 = 0; let mut o: u64 = 0;
+    while i + 4 <= slen {
+        let a = mk_b64u_val(mk_ld_u8(src + i)); let c = mk_b64u_val(mk_ld_u8(src + i + 1));
+        let d = mk_b64u_val(mk_ld_u8(src + i + 2)); let e = mk_b64u_val(mk_ld_u8(src + i + 3));
+        if a >= 64 || c >= 64 || d >= 64 || e >= 64 || o + 3 > cap { return MK_NEG1; }
+        let v = (a << 18) | (c << 12) | (d << 6) | e;
+        mk_st_u8(dst + o, (v >> 16) & 255); mk_st_u8(dst + o + 1, (v >> 8) & 255); mk_st_u8(dst + o + 2, v & 255);
+        o = o + 3; i = i + 4;
+    }
+    if rem == 2 {
+        let a = mk_b64u_val(mk_ld_u8(src + i)); let c = mk_b64u_val(mk_ld_u8(src + i + 1));
+        if a >= 64 || c >= 64 || (c & 15) != 0 || o + 1 > cap { return MK_NEG1; }
+        mk_st_u8(dst + o, (a << 2) | (c >> 4)); o = o + 1;
+    } else if rem == 3 {
+        let a = mk_b64u_val(mk_ld_u8(src + i)); let c = mk_b64u_val(mk_ld_u8(src + i + 1));
+        let d = mk_b64u_val(mk_ld_u8(src + i + 2));
+        if a >= 64 || c >= 64 || d >= 64 || (d & 3) != 0 || o + 2 > cap { return MK_NEG1; }
+        mk_st_u8(dst + o, (a << 2) | (c >> 4)); mk_st_u8(dst + o + 1, ((c & 15) << 4) | (d >> 2)); o = o + 2;
+    }
+    o
+}
+
+// Convert file:/// URI to canonical path (rejects non-file://, traversal "..", NUL, Windows drive strip).
+fn mk_file_uri_to_path(src: u64, slen: u64, dst: u64, cap: u64) -> u64 {
+    if mk_starts_s(src, slen, "file://".as_bytes()) == 0 { return MK_NEG1; }
+    let rp = src + 7; let rl = slen - 7;
+    if rl == 0 || mk_ld_u8(rp) != 47 { return MK_NEG1; }
+    let mut i: u64 = 0; let mut o: u64 = 0;
+    while i < rl && o < cap {
+        let b = mk_ld_u8(rp + i);
+        if b == 0 { return MK_NEG1; }
+        if b == 37 && i + 2 < rl {
+            let hi = mj_hex(mk_ld_u8(rp + i + 1)); let lo = mj_hex(mk_ld_u8(rp + i + 2));
+            if hi != 255 && lo != 255 {
+                let dec = (hi << 4) | lo;
+                if dec == 0 { return MK_NEG1; }
+                mk_st_u8(dst + o, dec); o = o + 1; i = i + 3;
+            } else { mk_st_u8(dst + o, b); o = o + 1; i = i + 1; }
+        } else { mk_st_u8(dst + o, b); o = o + 1; i = i + 1; }
+    }
+    // Reject path traversal segments ("/../" or trailing "/..")
+    if mk_ends_s(dst, o, "/..".as_bytes()) == 1 || o == 2 && mk_eq_s(dst, 2, "..".as_bytes()) == 1 { return MK_NEG1; }
+    let mut j: u64 = 0;
+    while j + 4 <= o {
+        if mk_ld_u8(dst + j) == 47 && mk_ld_u8(dst + j + 1) == 46 && mk_ld_u8(dst + j + 2) == 46 && mk_ld_u8(dst + j + 3) == 47 { return MK_NEG1; }
+        j = j + 1;
+    }
+    // Strip leading '/' for Windows drive prefix (/C:/...) matching kit_policy::mk_win_drive_prefix
+    if o > 3 && mk_ld_u8(dst) == 47 && mk_ld_u8(dst + 2) == 58 {
+        mk_copy(dst, dst + 1, o - 1); return o - 1;
+    }
+    o
+}
+
+// Tokenize identifier / text into JSON array of lowercase whole + split sub-words (exact parity w/ search.rs).
+fn mk_is_ident_b(b: u64) -> u64 {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 { 1 } else { 0 }
+}
+fn mk_is_up(b: u64) -> u64 { if b >= 65 && b <= 90 { 1 } else { 0 } }
+fn mk_is_lw(b: u64) -> u64 { if b >= 97 && b <= 122 { 1 } else { 0 } }
+
+fn mk_emit_tok(w: u64, first_p: u64, src: u64, slen: u64) {
+    if sx_mem_load_u64(first_p) == 0 { wb_b(w, 44); }
+    let _ = sx_mem_store_u64(first_p, 0);
+    wb_b(w, 34);
+    let mut i: u64 = 0; while i < slen { wb_b(w, mk_lo(mk_ld_u8(src + i))); i = i + 1; }
+    wb_b(w, 34);
+}
+
+fn mk_push_ident_json(w: u64, first_p: u64, p: u64, n: u64, tmp: u64) {
+    if n < 2 || n > 64 { return; }
+    // Collect split parts into tmp (max 32 parts * 16 B: off, len)
+    let mut pcnt: u64 = 0;
+    let mut pos: u64 = 0;
+    while pos < n {
+        while pos < n && mk_ld_u8(p + pos) == 95 { pos = pos + 1; }
+        let ps = pos;
+        while pos < n && mk_ld_u8(p + pos) != 95 { pos = pos + 1; }
+        let pe = pos;
+        if pe > ps {
+            let mut cs = ps;
+            let mut i = ps + 1;
+            while i < pe {
+                let prev = mk_ld_u8(p + i - 1); let cur = mk_ld_u8(p + i);
+                let nxt_lw = if i + 1 < pe { mk_is_lw(mk_ld_u8(p + i + 1)) } else { 0 };
+                let bnd = if (mk_is_up(cur) == 1 && (mk_is_lw(prev) == 1 || mk_is_dig(prev) == 1 || (mk_is_up(prev) == 1 && nxt_lw == 1)))
+                    || (mk_is_dig(cur) != mk_is_dig(prev))
+                { 1 } else { 0 };
+                if bnd == 1 && pcnt < 32 {
+                    let _ = sx_mem_store_u64(tmp + pcnt * 16, cs); let _ = sx_mem_store_u64(tmp + pcnt * 16 + 8, i - cs);
+                    pcnt = pcnt + 1; cs = i;
+                }
+                i = i + 1;
+            }
+            if pcnt < 32 {
+                let _ = sx_mem_store_u64(tmp + pcnt * 16, cs); let _ = sx_mem_store_u64(tmp + pcnt * 16 + 8, pe - cs);
+                pcnt = pcnt + 1;
+            }
+        }
+    }
+    mk_emit_tok(w, first_p, p, n);
+    if pcnt > 1 {
+        let mut k: u64 = 0;
+        while k < pcnt {
+            let s = sx_mem_load_u64(tmp + k * 16); let l = sx_mem_load_u64(tmp + k * 16 + 8);
+            let mut all_dig: u64 = 1; let mut j: u64 = 0;
+            while j < l { if mk_is_dig(mk_ld_u8(p + s + j)) == 0 { all_dig = 0; } j = j + 1; }
+            if l >= 2 && all_dig == 0 { mk_emit_tok(w, first_p, p + s, l); }
+            k = k + 1;
+        }
+    }
+}
+
+fn mk_tokenize_json_arr(w: u64, src: u64, slen: u64, tmp: u64) {
+    let first_p = tmp + 512; let _ = sx_mem_store_u64(first_p, 1);
+    wb_b(w, 91);
+    let mut i: u64 = 0;
+    while i < slen {
+        while i < slen && mk_is_ident_b(mk_ld_u8(src + i)) == 0 { i = i + 1; }
+        let s = i;
+        while i < slen && mk_is_ident_b(mk_ld_u8(src + i)) == 1 { i = i + 1; }
+        if i > s { mk_push_ident_json(w, first_p, src + s, i - s, tmp); }
+    }
+    wb_b(w, 93);
+}

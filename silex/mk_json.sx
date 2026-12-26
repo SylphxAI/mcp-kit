@@ -1,0 +1,207 @@
+// mcp-kit/silex/mk_json.sx — Minimal strict RFC 8259 JSON scanner & field extractor
+// (zero heap, bounded nesting depth, rejects trailing garbage/unescaped controls).
+
+fn mj_skip_ws(p: u64, n: u64, i: u64) -> u64 {
+    let mut k = i;
+    while k < n && mk_is_ws(mk_ld_u8(p + k)) == 1 { k = k + 1; }
+    k
+}
+
+fn mj_hex(b: u64) -> u64 {
+    if b >= 48 && b <= 57 { return b - 48; }
+    if b >= 65 && b <= 70 { return b - 55; }
+    if b >= 97 && b <= 102 { return b - 87; }
+    255
+}
+
+// Parse JSON string starting at opening '"' (p+i). Returns index after closing '"' or MK_NEG1.
+fn mj_scan_str(p: u64, n: u64, i: u64) -> u64 {
+    if i >= n || mk_ld_u8(p + i) != 34 { return MK_NEG1; }
+    let mut k = i + 1;
+    while k < n {
+        let b = mk_ld_u8(p + k);
+        if b == 34 { return k + 1; }
+        if b < 32 { return MK_NEG1; }
+        if b == 92 {
+            if k + 1 >= n { return MK_NEG1; }
+            let e = mk_ld_u8(p + k + 1);
+            if e == 117 {
+                if k + 5 >= n { return MK_NEG1; }
+                let mut h: u64 = 0;
+                while h < 4 { if mj_hex(mk_ld_u8(p + k + 2 + h)) == 255 { return MK_NEG1; } h = h + 1; }
+                k = k + 6;
+            } else if e == 34 || e == 92 || e == 47 || e == 98 || e == 102 || e == 110 || e == 114 || e == 116 {
+                k = k + 2;
+            } else { return MK_NEG1; }
+        } else { k = k + 1; }
+    }
+    MK_NEG1
+}
+
+// Unescape raw JSON string content (between quotes) into dst. Returns length or MK_NEG1.
+fn mj_unesc(src: u64, slen: u64, dst: u64, cap: u64) -> u64 {
+    let mut i: u64 = 0; let mut o: u64 = 0;
+    while i < slen && o < cap {
+        let b = mk_ld_u8(src + i);
+        if b == 92 && i + 1 < slen {
+            let e = mk_ld_u8(src + i + 1);
+            if e == 34 { mk_st_u8(dst + o, 34); o = o + 1; i = i + 2; }
+            else if e == 92 { mk_st_u8(dst + o, 92); o = o + 1; i = i + 2; }
+            else if e == 47 { mk_st_u8(dst + o, 47); o = o + 1; i = i + 2; }
+            else if e == 110 { mk_st_u8(dst + o, 10); o = o + 1; i = i + 2; }
+            else if e == 114 { mk_st_u8(dst + o, 13); o = o + 1; i = i + 2; }
+            else if e == 116 { mk_st_u8(dst + o, 9); o = o + 1; i = i + 2; }
+            else if e == 98 { mk_st_u8(dst + o, 8); o = o + 1; i = i + 2; }
+            else if e == 102 { mk_st_u8(dst + o, 12); o = o + 1; i = i + 2; }
+            else if e == 117 && i + 5 < slen {
+                let cp = (mj_hex(mk_ld_u8(src + i + 2)) << 12) | (mj_hex(mk_ld_u8(src + i + 3)) << 8)
+                    | (mj_hex(mk_ld_u8(src + i + 4)) << 4) | mj_hex(mk_ld_u8(src + i + 5));
+                if cp < 128 { mk_st_u8(dst + o, cp); o = o + 1; }
+                else if cp < 2048 && o + 1 < cap {
+                    mk_st_u8(dst + o, 192 | (cp >> 6)); mk_st_u8(dst + o + 1, 128 | (cp & 63)); o = o + 2;
+                } else if o + 2 < cap {
+                    mk_st_u8(dst + o, 224 | (cp >> 12)); mk_st_u8(dst + o + 1, 128 | ((cp >> 6) & 63));
+                    mk_st_u8(dst + o + 2, 128 | (cp & 63)); o = o + 3;
+                }
+                i = i + 6;
+            } else { return MK_NEG1; }
+        } else { mk_st_u8(dst + o, b); o = o + 1; i = i + 1; }
+    }
+    o
+}
+
+// Validate & skip any JSON value starting at i (depth<=32). Returns end offset or MK_NEG1.
+fn mj_skip_val(p: u64, n: u64, i: u64, depth: u64) -> u64 {
+    if depth > 32 { return MK_NEG1; }
+    let mut k = mj_skip_ws(p, n, i);
+    if k >= n { return MK_NEG1; }
+    let b = mk_ld_u8(p + k);
+    if b == 34 { return mj_scan_str(p, n, k); }
+    if b == 116 && k + 4 <= n && mk_eq_s(p + k, 4, "true".as_bytes()) == 1 { return k + 4; }
+    if b == 102 && k + 5 <= n && mk_eq_s(p + k, 5, "false".as_bytes()) == 1 { return k + 5; }
+    if b == 110 && k + 4 <= n && mk_eq_s(p + k, 4, "null".as_bytes()) == 1 { return k + 4; }
+    if b == 45 || mk_is_dig(b) == 1 {
+        if b == 45 { k = k + 1; if k >= n { return MK_NEG1; } }
+        let d0 = mk_ld_u8(p + k);
+        if mk_is_dig(d0) == 0 { return MK_NEG1; }
+        if d0 == 48 { k = k + 1; } else { while k < n && mk_is_dig(mk_ld_u8(p + k)) == 1 { k = k + 1; } }
+        if k < n && mk_ld_u8(p + k) == 46 {
+            k = k + 1; if k >= n || mk_is_dig(mk_ld_u8(p + k)) == 0 { return MK_NEG1; }
+            while k < n && mk_is_dig(mk_ld_u8(p + k)) == 1 { k = k + 1; }
+        }
+        if k < n && (mk_ld_u8(p + k) == 101 || mk_ld_u8(p + k) == 69) {
+            k = k + 1;
+            if k < n && (mk_ld_u8(p + k) == 43 || mk_ld_u8(p + k) == 45) { k = k + 1; }
+            if k >= n || mk_is_dig(mk_ld_u8(p + k)) == 0 { return MK_NEG1; }
+            while k < n && mk_is_dig(mk_ld_u8(p + k)) == 1 { k = k + 1; }
+        }
+        return k;
+    }
+    if b == 91 {
+        k = mj_skip_ws(p, n, k + 1);
+        if k < n && mk_ld_u8(p + k) == 93 { return k + 1; }
+        let mut done: u64 = 0;
+        while done == 0 {
+            k = mj_skip_val(p, n, k, depth + 1);
+            if k == MK_NEG1 { return MK_NEG1; }
+            k = mj_skip_ws(p, n, k);
+            if k >= n { return MK_NEG1; }
+            let sep = mk_ld_u8(p + k);
+            if sep == 93 { return k + 1; }
+            if sep != 44 { return MK_NEG1; }
+            k = k + 1;
+        }
+        return MK_NEG1;
+    }
+    if b == 123 {
+        k = mj_skip_ws(p, n, k + 1);
+        if k < n && mk_ld_u8(p + k) == 125 { return k + 1; }
+        let mut done: u64 = 0;
+        while done == 0 {
+            k = mj_skip_ws(p, n, k);
+            k = mj_scan_str(p, n, k);
+            if k == MK_NEG1 { return MK_NEG1; }
+            k = mj_skip_ws(p, n, k);
+            if k >= n || mk_ld_u8(p + k) != 58 { return MK_NEG1; }
+            k = mj_skip_val(p, n, k + 1, depth + 1);
+            if k == MK_NEG1 { return MK_NEG1; }
+            k = mj_skip_ws(p, n, k);
+            if k >= n { return MK_NEG1; }
+            let sep = mk_ld_u8(p + k);
+            if sep == 125 { return k + 1; }
+            if sep != 44 { return MK_NEG1; }
+            k = k + 1;
+        }
+        return MK_NEG1;
+    }
+    MK_NEG1
+}
+
+// Validate entire JSON document. Returns 1 if valid RFC 8259, else 0.
+fn mj_valid(p: u64, n: u64) -> u64 {
+    let e = mj_skip_val(p, n, 0, 0);
+    if e == MK_NEG1 { return 0; }
+    let e2 = mj_skip_ws(p, n, e);
+    if e2 == n { 1 } else { 0 }
+}
+
+// Find top-level key in JSON object [p, p+n). Writes raw value (vp, vl). Returns 1 if found.
+fn mj_obj_get(p: u64, n: u64, key: &[u8], out_vp: u64, out_vl: u64) -> u64 {
+    let mut k = mj_skip_ws(p, n, 0);
+    if k >= n || mk_ld_u8(p + k) != 123 { return 0; }
+    k = mj_skip_ws(p, n, k + 1);
+    if k < n && mk_ld_u8(p + k) == 125 { return 0; }
+    while k < n {
+        k = mj_skip_ws(p, n, k);
+        let ke = mj_scan_str(p, n, k);
+        if ke == MK_NEG1 { return 0; }
+        let kp = p + k + 1; let kl = ke - k - 2;
+        k = mj_skip_ws(p, n, ke);
+        if k >= n || mk_ld_u8(p + k) != 58 { return 0; }
+        let vs = mj_skip_ws(p, n, k + 1);
+        let ve = mj_skip_val(p, n, vs, 1);
+        if ve == MK_NEG1 { return 0; }
+        if mk_eq_s(kp, kl, key) == 1 {
+            let _ = sx_mem_store_u64(out_vp, p + vs);
+            let _ = sx_mem_store_u64(out_vl, ve - vs);
+            return 1;
+        }
+        k = mj_skip_ws(p, n, ve);
+        if k >= n || mk_ld_u8(p + k) == 125 { return 0; }
+        if mk_ld_u8(p + k) != 44 { return 0; }
+        k = k + 1;
+    }
+    0
+}
+
+// Extract string field (unescaped) into dst; returns 1 if string field found & valid, writes len to out_l.
+fn mj_obj_str(p: u64, n: u64, key: &[u8], dst: u64, cap: u64, out_l: u64) -> u64 {
+    let vp = dst + cap + 16; let vl = dst + cap + 24;
+    if mj_obj_get(p, n, key, vp, vl) == 0 { return 0; }
+    let rvp = sx_mem_load_u64(vp); let rvl = sx_mem_load_u64(vl);
+    if rvl < 2 || mk_ld_u8(rvp) != 34 || mk_ld_u8(rvp + rvl - 1) != 34 { return 0; }
+    let ul = mj_unesc(rvp + 1, rvl - 2, dst, cap);
+    if ul == MK_NEG1 { return 0; }
+    let _ = sx_mem_store_u64(out_l, ul); 1
+}
+
+// Check if string `needle` equals raw JSON string `rvp..rvl` OR appears in raw JSON string array.
+fn mj_val_has_str(rvp: u64, rvl: u64, needle_p: u64, needle_l: u64) -> u64 {
+    if rvl >= 2 && mk_ld_u8(rvp) == 34 && mk_ld_u8(rvp + rvl - 1) == 34 {
+        return mk_eq_mem(rvp + 1, rvl - 2, needle_p, needle_l);
+    }
+    if rvl >= 2 && mk_ld_u8(rvp) == 91 && mk_ld_u8(rvp + rvl - 1) == 93 {
+        let mut k = mj_skip_ws(rvp, rvl, 1);
+        while k < rvl - 1 {
+            if mk_ld_u8(rvp + k) == 34 {
+                let e = mj_scan_str(rvp, rvl, k);
+                if e == MK_NEG1 { return 0; }
+                if mk_eq_mem(rvp + k + 1, e - k - 2, needle_p, needle_l) == 1 { return 1; }
+                k = mj_skip_ws(rvp, rvl, e);
+            } else { return 0; }
+            if k < rvl - 1 && mk_ld_u8(rvp + k) == 44 { k = mj_skip_ws(rvp, rvl, k + 1); }
+            else { k = rvl; }
+        }
+    }
+    0
+}

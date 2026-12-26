@@ -1,0 +1,307 @@
+// mcp-kit/silex/mk_sys.sx — 16 MiB mmap arena, aligned byte ops, byte writer,
+// env/cmdline/TCP/signalfd helpers built on std::sys::linux_syscall.
+
+const MK_NEG1: u64 = 18446744073709551615;
+const MK_AT_FDCWD: u64 = 18446744073709551516;
+const MK_O_RDONLY: u64 = 0;
+const MK_O_CLOEXEC: u64 = 524288;
+const MK_AF_INET: u64 = 2;
+const MK_SOCK_STREAM: u64 = 1;
+const MK_SOCK_CLOEXEC: u64 = 524288;
+const MK_SOL_SOCKET: u64 = 1;
+const MK_SO_REUSEADDR: u64 = 2;
+const MK_IPPROTO_TCP: u64 = 6;
+const MK_TCP_NODELAY: u64 = 1;
+const MK_SFD_NONBLOCK: u64 = 2048;
+const MK_SFD_CLOEXEC: u64 = 524288;
+const MK_SIG_BLOCK: u64 = 0;
+const MK_SIGTERM: u64 = 15;
+const MK_SIGINT: u64 = 2;
+const MK_SIGPIPE: u64 = 13;
+const MK_NR_POLL: u64 = 7;
+const MK_POLLIN: u64 = 1;
+
+// 16 MiB anonymous mmap arena layout:
+//   0x000000 .. 0x00FFFF : global state & scratch
+//   0x010000 .. 0x01FFFF : env snapshot (64 KiB)
+//   0x020000 .. 0x02FFFF : cmdline snapshot (64 KiB)
+//   0x040000 .. 0x13FFFF : HTTP/stdio request buffer (1 MiB)
+//   0x140000 .. 0x17FFFF : HTTP response header buffer (256 KiB)
+//   0x180000 .. 0x27FFFF : HTTP/stdio response body buffer (1 MiB)
+//   0x280000 .. 0x47FFFF : JWT/JSON/tool temp work arena (2 MiB)
+const MK_ARENA_SZ: u64 = 16777216;
+const MK_ENV_OFF: u64 = 65536;
+const MK_CMD_OFF: u64 = 131072;
+const MK_REQ_OFF: u64 = 262144;
+const MK_REQ_CAP: u64 = 1048576;
+const MK_HDR_OFF: u64 = 1310720;
+const MK_HDR_CAP: u64 = 262144;
+const MK_BODY_OFF: u64 = 1572864;
+const MK_BODY_CAP: u64 = 1048576;
+const MK_TMP_OFF: u64 = 2621440;
+
+// State slots (u64 offsets from arena base):
+const ST_ENV_LEN: u64 = 0;
+const ST_CMD_LEN: u64 = 8;
+const ST_PORT: u64 = 16;
+const ST_RES_P: u64 = 24;
+const ST_RES_L: u64 = 32;
+const ST_PATH_P: u64 = 40;
+const ST_PATH_L: u64 = 48;
+const ST_ISS_P: u64 = 56;
+const ST_ISS_L: u64 = 64;
+const ST_SCOPES_P: u64 = 72;
+const ST_SCOPES_L: u64 = 80;
+const ST_REQ_SC_P: u64 = 88;
+const ST_REQ_SC_L: u64 = 96;
+const ST_META_P: u64 = 104;
+const ST_META_L: u64 = 112;
+const ST_REV_P: u64 = 120;
+const ST_REV_L: u64 = 128;
+const ST_INSEC_DEV: u64 = 136;
+const ST_HOST_P: u64 = 144;
+const ST_HOST_L: u64 = 152;
+const ST_ORIGINS_P: u64 = 160;
+const ST_ORIGINS_L: u64 = 168;
+const ST_SCRATCH: u64 = 4096;
+
+fn mk_ld_u8(addr: u64) -> u64 { (sx_mem_load_u32(addr & (0 - 4)) >> ((addr & 3) * 8)) & 255 }
+fn mk_st_u8(addr: u64, val: u64) {
+    let al = addr & (0 - 4); let sh = (addr & 3) * 8;
+    let cur = sx_mem_load_u32(al); let mask = 255 << sh;
+    let _ = sx_mem_store_u32(al, (cur & (4294967295 ^ mask)) | ((val & 255) << sh));
+}
+fn mk_ld_u16_le(addr: u64) -> u64 { mk_ld_u8(addr) | (mk_ld_u8(addr + 1) << 8) }
+fn mk_st_u16_le(addr: u64, v: u64) { mk_st_u8(addr, v & 255); mk_st_u8(addr + 1, (v >> 8) & 255); }
+fn mk_copy(dst: u64, src: u64, n: u64) {
+    let mut i: u64 = 0; while i < n { mk_st_u8(dst + i, mk_ld_u8(src + i)); i = i + 1; }
+}
+fn mk_copy_s(dst: u64, s: &[u8]) -> u64 {
+    let n = s.len(); let mut i: u64 = 0; while i < n { mk_st_u8(dst + i, s[i] as u64); i = i + 1; } n
+}
+fn mk_zero(dst: u64, n: u64) {
+    let mut i: u64 = 0;
+    while i + 8 <= n { let _ = sx_mem_store_u64(dst + i, 0); i = i + 8; }
+    while i < n { mk_st_u8(dst + i, 0); i = i + 1; }
+}
+fn mk_lo(b: u64) -> u64 { if b >= 65 && b <= 90 { b + 32 } else { b } }
+fn mk_hi(b: u64) -> u64 { if b >= 97 && b <= 122 { b - 32 } else { b } }
+fn mk_is_ws(b: u64) -> u64 { if b == 32 || b == 9 || b == 13 || b == 10 { 1 } else { 0 } }
+fn mk_is_dig(b: u64) -> u64 { if b >= 48 && b <= 57 { 1 } else { 0 } }
+fn mk_is_alnum(b: u64) -> u64 { if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) { 1 } else { 0 } }
+
+fn mk_eq_mem(a: u64, al: u64, b: u64, bl: u64) -> u64 {
+    if al != bl { return 0; }
+    let mut i: u64 = 0; while i < al { if mk_ld_u8(a + i) != mk_ld_u8(b + i) { return 0; } i = i + 1; } 1
+}
+fn mk_eq_ci_mem(a: u64, al: u64, b: u64, bl: u64) -> u64 {
+    if al != bl { return 0; }
+    let mut i: u64 = 0; while i < al { if mk_lo(mk_ld_u8(a + i)) != mk_lo(mk_ld_u8(b + i)) { return 0; } i = i + 1; } 1
+}
+fn mk_eq_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    if al != s.len() { return 0; }
+    let mut i: u64 = 0; while i < al { if mk_ld_u8(a + i) != (s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn mk_eq_ci_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    if al != s.len() { return 0; }
+    let mut i: u64 = 0; while i < al { if mk_lo(mk_ld_u8(a + i)) != mk_lo(s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn mk_starts_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    let sl = s.len(); if al < sl { return 0; }
+    let mut i: u64 = 0; while i < sl { if mk_ld_u8(a + i) != (s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn mk_ends_s(a: u64, al: u64, s: &[u8]) -> u64 {
+    let sl = s.len(); if al < sl { return 0; }
+    let off = al - sl; let mut i: u64 = 0; while i < sl { if mk_ld_u8(a + off + i) != (s[i] as u64) { return 0; } i = i + 1; } 1
+}
+fn mk_find_b(p: u64, n: u64, ch: u64) -> u64 {
+    let mut i: u64 = 0; while i < n { if mk_ld_u8(p + i) == ch { return i; } i = i + 1; } MK_NEG1
+}
+fn mk_trim(ptr: u64, len: u64, op: u64, ol: u64) {
+    let mut s: u64 = 0; let mut e = len;
+    while s < e && mk_is_ws(mk_ld_u8(ptr + s)) == 1 { s = s + 1; }
+    while e > s && mk_is_ws(mk_ld_u8(ptr + e - 1)) == 1 { e = e - 1; }
+    let _ = sx_mem_store_u64(op, ptr + s); let _ = sx_mem_store_u64(ol, e - s);
+}
+fn mk_parse_u64(p: u64, n: u64, out: u64) -> u64 {
+    if n == 0 { return 0; }
+    let mut v: u64 = 0; let mut i: u64 = 0;
+    while i < n {
+        let b = mk_ld_u8(p + i); if b < 48 || b > 57 { return 0; }
+        if v > 1844674407370955161 { return 0; }
+        v = v * 10 + (b - 48); i = i + 1;
+    }
+    let _ = sx_mem_store_u64(out, v); 1
+}
+fn mk_parse_i64(p: u64, n: u64, out: u64) -> u64 {
+    if n == 0 { return 0; }
+    let neg = if mk_ld_u8(p) == 45 { 1 } else { 0 };
+    let sp = p + neg; let sn = n - neg;
+    if sn == 0 { return 0; }
+    let mut v: u64 = 0;
+    if mk_parse_u64(sp, sn, out) == 0 { return 0; }
+    v = sx_mem_load_u64(out);
+    if neg != 0 { let _ = sx_mem_store_u64(out, 0 - v); }
+    1
+}
+
+// Byte writer (24 B: +0 ptr, +8 len, +16 cap).
+fn wb_init(w: u64, p: u64, cap: u64) { let _ = sx_mem_store_u64(w, p); let _ = sx_mem_store_u64(w + 8, 0); let _ = sx_mem_store_u64(w + 16, cap); }
+fn wb_len(w: u64) -> u64 { sx_mem_load_u64(w + 8) }
+fn wb_ptr(w: u64) -> u64 { sx_mem_load_u64(w) }
+fn wb_b(w: u64, b: u64) {
+    let n = sx_mem_load_u64(w + 8);
+    if n < sx_mem_load_u64(w + 16) { mk_st_u8(sx_mem_load_u64(w) + n, b); let _ = sx_mem_store_u64(w + 8, n + 1); }
+}
+fn wb_mem(w: u64, src: u64, len: u64) {
+    let n = sx_mem_load_u64(w + 8); let cap = sx_mem_load_u64(w + 16);
+    let take = if n + len <= cap { len } else { if n < cap { cap - n } else { 0 } };
+    if take > 0 { mk_copy(sx_mem_load_u64(w) + n, src, take); let _ = sx_mem_store_u64(w + 8, n + take); }
+}
+fn wb_s(w: u64, s: &[u8]) {
+    let sl = s.len(); let n = sx_mem_load_u64(w + 8); let cap = sx_mem_load_u64(w + 16);
+    let take = if n + sl <= cap { sl } else { if n < cap { cap - n } else { 0 } };
+    let dst = sx_mem_load_u64(w) + n;
+    let mut i: u64 = 0; while i < take { mk_st_u8(dst + i, s[i] as u64); i = i + 1; }
+    if take > 0 { let _ = sx_mem_store_u64(w + 8, n + take); }
+}
+fn wb_u64(w: u64, val: u64) {
+    if val == 0 { wb_b(w, 48); return; }
+    let mut lo: u64 = 0; let mut hi: u64 = 0; let mut t = val; let mut c: u64 = 0;
+    while t > 0 && c < 20 {
+        let d = (t % 10) + 48;
+        if c < 8 { lo = lo | (d << (c * 8)); } else if c < 16 { hi = hi | (d << ((c - 8) * 8)); }
+        t = t / 10; c = c + 1;
+    }
+    if c > 16 { wb_u64(w, val / 10000000000000000); wb_u64(w, val % 10000000000000000); return; }
+    let mut i = c; while i > 0 { i = i - 1; wb_b(w, if i < 8 { (lo >> (i * 8)) & 255 } else { (hi >> ((i - 8) * 8)) & 255 }); }
+}
+fn wb_hex2(w: u64, b: u64) {
+    let h = (b >> 4) & 15; let l = b & 15;
+    wb_b(w, if h < 10 { 48 + h } else { 87 + h });
+    wb_b(w, if l < 10 { 48 + l } else { 87 + l });
+}
+fn wb_json_esc(w: u64, src: u64, len: u64) {
+    let mut i: u64 = 0;
+    while i < len {
+        let b = mk_ld_u8(src + i);
+        if b == 34 { wb_s(w, "\\\"".as_bytes()); }
+        else if b == 92 { wb_s(w, "\\\\".as_bytes()); }
+        else if b == 10 { wb_s(w, "\\n".as_bytes()); }
+        else if b == 13 { wb_s(w, "\\r".as_bytes()); }
+        else if b == 9 { wb_s(w, "\\t".as_bytes()); }
+        else if b < 32 { wb_s(w, "\\u00".as_bytes()); wb_hex2(w, b); }
+        else { wb_b(w, b); }
+        i = i + 1;
+    }
+}
+fn wb_json_str(w: u64, src: u64, len: u64) { wb_b(w, 34); wb_json_esc(w, src, len); wb_b(w, 34); }
+
+fn mk_arena_init() -> u64 {
+    let p = sys_mmap(0, MK_ARENA_SZ, 3, 34, MK_NEG1, 0);
+    if sys_is_err(p) { 0 } else { p }
+}
+fn mk_write_all(fd: u64, p: u64, n: u64) -> u64 {
+    let mut off: u64 = 0;
+    while off < n {
+        let rc = sys_write(fd, p + off, n - off);
+        if sys_is_err(rc) { if sys_errno(rc) != SYS_EINTR { return 0; } }
+        else if rc == 0 { return 0; } else { off = off + rc; }
+    }
+    1
+}
+fn mk_read_file_cap(ar: u64, path: &[u8], dst: u64, cap: u64) -> u64 {
+    let pb = ar + ST_SCRATCH + 1024; let pl = mk_copy_s(pb, path); mk_st_u8(pb + pl, 0);
+    let fd = sx_syscall6(SYS_NR_OPENAT, MK_AT_FDCWD, pb, MK_O_RDONLY | MK_O_CLOEXEC, 0, 0, 0);
+    if sys_is_err(fd) { return MK_NEG1; }
+    let mut tot: u64 = 0; let mut done: u64 = 0;
+    while done == 0 && tot < cap {
+        let rc = sys_read(fd, dst + tot, cap - tot);
+        if sys_is_err(rc) { if sys_errno(rc) != SYS_EINTR { tot = MK_NEG1; done = 1; } }
+        else if rc == 0 { done = 1; } else { tot = tot + rc; }
+    }
+    let _ = sys_close(fd); tot
+}
+fn mk_load_proc(ar: u64) {
+    let en = mk_read_file_cap(ar, "/proc/self/environ".as_bytes(), ar + MK_ENV_OFF, 65535);
+    if en != MK_NEG1 { let _ = sx_mem_store_u64(ar + ST_ENV_LEN, en); }
+    let cn = mk_read_file_cap(ar, "/proc/self/cmdline".as_bytes(), ar + MK_CMD_OFF, 65535);
+    if cn != MK_NEG1 { let _ = sx_mem_store_u64(ar + ST_CMD_LEN, cn); }
+}
+fn mk_getenv(ar: u64, key: &[u8], out_l: u64) -> u64 {
+    let base = ar + MK_ENV_OFF; let tot = sx_mem_load_u64(ar + ST_ENV_LEN); let kl = key.len();
+    let mut pos: u64 = 0;
+    while pos < tot {
+        let nul = mk_find_b(base + pos, tot - pos, 0);
+        let el = if nul == MK_NEG1 { tot - pos } else { nul };
+        if el > kl && mk_ld_u8(base + pos + kl) == 61 && mk_starts_s(base + pos, el, key) == 1 {
+            let _ = sx_mem_store_u64(out_l, el - kl - 1); return base + pos + kl + 1;
+        }
+        if nul == MK_NEG1 { pos = tot; } else { pos = pos + nul + 1; }
+    }
+    let _ = sx_mem_store_u64(out_l, 0); 0
+}
+fn mk_has_arg(ar: u64, want: &[u8]) -> u64 {
+    let base = ar + MK_CMD_OFF; let tot = sx_mem_load_u64(ar + ST_CMD_LEN);
+    let mut pos: u64 = 0; let mut idx: u64 = 0;
+    while pos < tot {
+        let nul = mk_find_b(base + pos, tot - pos, 0);
+        let al = if nul == MK_NEG1 { tot - pos } else { nul };
+        if idx >= 1 && mk_eq_s(base + pos, al, want) == 1 { return 1; }
+        idx = idx + 1; if nul == MK_NEG1 { pos = tot; } else { pos = pos + nul + 1; }
+    }
+    0
+}
+fn mk_realtime_sec(ar: u64) -> u64 {
+    let ts = ar + ST_SCRATCH + 1536; let _ = sys_clock_gettime(0, ts); sx_mem_load_u64(ts)
+}
+fn mk_pack_sa(sa: u64, ip_be: u64, port: u64) {
+    let _ = sx_mem_store_u64(sa, 0); let _ = sx_mem_store_u64(sa + 8, 0);
+    mk_st_u16_le(sa, MK_AF_INET); mk_st_u8(sa + 2, (port >> 8) & 255); mk_st_u8(sa + 3, port & 255);
+    mk_st_u8(sa + 4, (ip_be >> 24) & 255); mk_st_u8(sa + 5, (ip_be >> 16) & 255);
+    mk_st_u8(sa + 6, (ip_be >> 8) & 255); mk_st_u8(sa + 7, ip_be & 255);
+}
+fn mk_setsockopt_int(ar: u64, fd: u64, lvl: u64, opt: u64, val: u64) {
+    let b = ar + ST_SCRATCH + 1568; let _ = sx_mem_store_u32(b, val);
+    let _ = sx_syscall6(SYS_NR_SETSOCKOPT, fd, lvl, opt, b, 4, 0);
+}
+fn mk_tcp_listen(ar: u64, ip_be: u64, port: u64) -> u64 {
+    let fd = sys_socket(MK_AF_INET, MK_SOCK_STREAM | MK_SOCK_CLOEXEC, 0);
+    if sys_is_err(fd) { return MK_NEG1; }
+    mk_setsockopt_int(ar, fd, MK_SOL_SOCKET, MK_SO_REUSEADDR, 1);
+    let sa = ar + ST_SCRATCH + 1600; mk_pack_sa(sa, ip_be, port);
+    if sys_is_err(sys_bind(fd, sa, 16)) || sys_is_err(sys_listen(fd, 256)) { let _ = sys_close(fd); return MK_NEG1; }
+    fd
+}
+fn mk_setup_signals(ar: u64) -> u64 {
+    let m = ar + ST_SCRATCH + 1632; let _ = sx_mem_store_u64(m + 8, 0);
+    let _ = sx_mem_store_u64(m, (1 << (MK_SIGTERM - 1)) | (1 << (MK_SIGINT - 1)) | (1 << (MK_SIGPIPE - 1)));
+    let _ = sys_rt_sigprocmask(MK_SIG_BLOCK, m, 0, 8);
+    let _ = sx_mem_store_u64(m, (1 << (MK_SIGTERM - 1)) | (1 << (MK_SIGINT - 1)));
+    let sfd = sys_signalfd4(MK_NEG1, m, 8, MK_SFD_NONBLOCK | MK_SFD_CLOEXEC);
+    if sys_is_err(sfd) { MK_NEG1 } else { sfd }
+}
+fn mk_poll_listen(ar: u64, lfd: u64, sfd: u64, ms: u64) -> u64 {
+    let p = ar + ST_SCRATCH + 1664;
+    let _ = sx_mem_store_u32(p, lfd); mk_st_u16_le(p + 4, MK_POLLIN); mk_st_u16_le(p + 6, 0);
+    let nfds = if sfd != MK_NEG1 {
+        let _ = sx_mem_store_u32(p + 8, sfd); mk_st_u16_le(p + 12, MK_POLLIN); mk_st_u16_le(p + 14, 0); 2
+    } else { 1 };
+    let rc = sx_syscall6(MK_NR_POLL, p, nfds, ms, 0, 0, 0);
+    if sys_is_err(rc) || rc == 0 { return 0; }
+    if sfd != MK_NEG1 && (mk_ld_u16_le(p + 14) & MK_POLLIN) != 0 { return 2; }
+    if (mk_ld_u16_le(p + 6) & MK_POLLIN) != 0 { return 1; }
+    0
+}
+fn mk_poll_fd(ar: u64, fd: u64, ms: u64) -> u64 {
+    let p = ar + ST_SCRATCH + 1696;
+    let _ = sx_mem_store_u32(p, fd); mk_st_u16_le(p + 4, MK_POLLIN); mk_st_u16_le(p + 6, 0);
+    let rc = sx_syscall6(MK_NR_POLL, p, 1, ms, 0, 0, 0);
+    if sys_is_err(rc) || rc == 0 { 0 } else { if (mk_ld_u16_le(p + 6) & (MK_POLLIN | 16 | 8)) != 0 { 1 } else { 0 } }
+}
+fn mk_accept(ar: u64, lfd: u64) -> u64 {
+    let sa = ar + ST_SCRATCH + 1728; let sl = ar + ST_SCRATCH + 1760; let _ = sx_mem_store_u32(sl, 16);
+    let cfd = sx_syscall6(SYS_NR_ACCEPT4, lfd, sa, sl, MK_SOCK_CLOEXEC, 0, 0);
+    if sys_is_err(cfd) { return MK_NEG1; }
+    mk_setsockopt_int(ar, cfd, MK_IPPROTO_TCP, MK_TCP_NODELAY, 1); cfd
+}

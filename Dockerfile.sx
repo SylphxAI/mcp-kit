@@ -1,0 +1,16 @@
+# mcp-kit: 100% pure-Silex static x86-64 ELF64 (FROM scratch).
+# Zero Rust, zero C, zero libc, zero asm, zero committed binary blobs.
+# Build first via Silex Stage-3 (silexc-linux-x86_64) into silex/build/mcp-kit-sx.
+FROM scratch
+ARG SYLPHX_GIT_COMMIT_SHA=unknown
+ENV PORT=8080 \
+    MCP_PATH=/mcp \
+    MCP_RESOURCE=https://mcp.example.com/mcp \
+    MCP_ISSUER=https://auth.example.com \
+    SYLPHX_GIT_COMMIT_SHA=${SYLPHX_GIT_COMMIT_SHA}
+COPY silex/build/mcp-kit-sx /mcp-kit-sx
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
+  CMD ["/mcp-kit-sx", "healthcheck"]
+USER 65532:65532
+ENTRYPOINT ["/mcp-kit-sx", "http"]
