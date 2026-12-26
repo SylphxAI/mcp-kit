@@ -1,0 +1,11 @@
+root = mcp_kit_sx
+
+[pkg.mcp_kit_sx]
+version = 1.0.0
+caps = io,net,fs,clock
+grant = io,net,fs,clock
+dir = silex
+
+[deps]
+std = { repo = "SylphxAI/silex", subdir = "stdlib" }
+craton = { repo = "SylphxAI/craton", subdir = "sx" }

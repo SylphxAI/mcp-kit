@@ -1,0 +1,324 @@
+// mcp-kit/silex/mk_http_mcp.sx — MCP 2025-03-26 JSON-RPC 2.0 dispatcher + Streamable HTTP
+// server + RFC 9728 OAuth 2.1 protected resource metadata + fail-closed Bearer JWT validator.
+// Asymmetric JWS signature verification is delegated to craton::auth::oidc_jwks_verify (silex.pkg).
+
+fn mm_write_rpc_ok(w: u64, id_p: u64, id_l: u64, result_s: &[u8]) {
+    wb_s(w, "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
+    if id_l > 0 { wb_mem(w, id_p, id_l); } else { wb_s(w, "null".as_bytes()); }
+    wb_s(w, ",\"result\":".as_bytes()); wb_s(w, result_s); wb_b(w, 125);
+}
+
+fn mm_write_rpc_err(w: u64, id_p: u64, id_l: u64, code: &[u8], msg: &[u8]) {
+    wb_s(w, "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
+    if id_l > 0 { wb_mem(w, id_p, id_l); } else { wb_s(w, "null".as_bytes()); }
+    wb_s(w, ",\"error\":{\"code\":".as_bytes()); wb_s(w, code);
+    wb_s(w, ",\"message\":\"".as_bytes()); wb_s(w, msg); wb_s(w, "\"}}".as_bytes());
+}
+
+fn mm_tool_text_res(w: u64, id_p: u64, id_l: u64, text_p: u64, text_l: u64, is_err: u64) {
+    wb_s(w, "{\"jsonrpc\":\"2.0\",\"id\":".as_bytes());
+    if id_l > 0 { wb_mem(w, id_p, id_l); } else { wb_s(w, "null".as_bytes()); }
+    wb_s(w, ",\"result\":{\"content\":[{\"type\":\"text\",\"text\":".as_bytes());
+    wb_json_str(w, text_p, text_l);
+    wb_s(w, "}],\"isError\":".as_bytes());
+    if is_err != 0 { wb_s(w, "true".as_bytes()); } else { wb_s(w, "false".as_bytes()); }
+    wb_s(w, "}}".as_bytes());
+}
+
+// Dispatch one JSON-RPC 2.0 MCP message. Returns 1 if response written, 0 for notifications.
+fn mm_handle_one(ar: u64, msg_p: u64, msg_l: u64, w: u64) -> u64 {
+    let sc = ar + MK_TMP_OFF;
+    if mj_valid(msg_p, msg_l) == 0 {
+        mm_write_rpc_err(w, 0, 0, "-32700".as_bytes(), "Parse error".as_bytes()); return 1;
+    }
+    let id_vp = sc; let id_vl = sc + 8;
+    let has_id = mj_obj_get(msg_p, msg_l, "id".as_bytes(), id_vp, id_vl);
+    let ip = if has_id == 1 { sx_mem_load_u64(id_vp) } else { 0 };
+    let il = if has_id == 1 { sx_mem_load_u64(id_vl) } else { 0 };
+    let meth_b = sc + 64; let meth_l_p = sc + 200;
+    if mj_obj_str(msg_p, msg_l, "method".as_bytes(), meth_b, 128, meth_l_p) == 0 {
+        mm_write_rpc_err(w, ip, il, "-32600".as_bytes(), "Invalid Request".as_bytes()); return 1;
+    }
+    let ml = sx_mem_load_u64(meth_l_p);
+    if mk_starts_s(meth_b, ml, "notifications/".as_bytes()) == 1 || (has_id == 0 && mk_eq_s(meth_b, ml, "initialized".as_bytes()) == 1) {
+        return 0;
+    }
+    if mk_eq_s(meth_b, ml, "initialize".as_bytes()) == 1 {
+        mm_write_rpc_ok(w, ip, il, "{\"protocolVersion\":\"2025-03-26\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mcp-kit-sx\",\"title\":\"Sylphx MCP Kit (Pure Silex)\",\"version\":\"0.1.0\"}}".as_bytes());
+        return 1;
+    }
+    if mk_eq_s(meth_b, ml, "ping".as_bytes()) == 1 { mm_write_rpc_ok(w, ip, il, "{}".as_bytes()); return 1; }
+    if mk_eq_s(meth_b, ml, "tools/list".as_bytes()) == 1 {
+        mm_write_rpc_ok(w, ip, il, "{\"tools\":[{\"name\":\"kit_tokenize\",\"description\":\"Split code identifiers into lowercase search tokens\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},{\"name\":\"kit_resolve_root\",\"description\":\"Decode and validate a file:// workspace root URI\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"uri\":{\"type\":\"string\"}},\"required\":[\"uri\"]}},{\"name\":\"kit_b64url_encode\",\"description\":\"RFC 4648 base64url encode without padding\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}},{\"name\":\"kit_b64url_decode\",\"description\":\"Strict RFC 4648 base64url decode with pad-bit validation\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"token\":{\"type\":\"string\"}},\"required\":[\"token\"]}}]}".as_bytes());
+        return 1;
+    }
+    if mk_eq_s(meth_b, ml, "tools/call".as_bytes()) == 1 {
+        let pp = sc + 256; let pl = sc + 264;
+        if mj_obj_get(msg_p, msg_l, "params".as_bytes(), pp, pl) == 0 {
+            mm_write_rpc_err(w, ip, il, "-32602".as_bytes(), "Missing params".as_bytes()); return 1;
+        }
+        let rp = sx_mem_load_u64(pp); let rl = sx_mem_load_u64(pl);
+        let tname = sc + 320; let tnl_p = sc + 460;
+        if mj_obj_str(rp, rl, "name".as_bytes(), tname, 128, tnl_p) == 0 {
+            mm_write_rpc_err(w, ip, il, "-32602".as_bytes(), "Missing tool name".as_bytes()); return 1;
+        }
+        let tnl = sx_mem_load_u64(tnl_p);
+        let ap = sc + 512; let al = sc + 520;
+        let has_a = mj_obj_get(rp, rl, "arguments".as_bytes(), ap, al);
+        let arp = if has_a == 1 { sx_mem_load_u64(ap) } else { 0 };
+        let arl = if has_a == 1 { sx_mem_load_u64(al) } else { 0 };
+        let in_b = sc + 1024; let in_l_p = sc + 100000;
+        let out_b = sc + 131072; let ow = sc + 262144; wb_init(ow, out_b, 65536);
+        if mk_eq_s(tname, tnl, "kit_tokenize".as_bytes()) == 1 {
+            if has_a == 0 || mj_obj_str(arp, arl, "text".as_bytes(), in_b, 65536, in_l_p) == 0 {
+                let el = mk_copy_s(out_b, "missing text argument".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+            }
+            mk_tokenize_json_arr(ow, in_b, sx_mem_load_u64(in_l_p), sc + 262208);
+            mm_tool_text_res(w, ip, il, wb_ptr(ow), wb_len(ow), 0); return 1;
+        }
+        if mk_eq_s(tname, tnl, "kit_resolve_root".as_bytes()) == 1 {
+            if has_a == 0 || mj_obj_str(arp, arl, "uri".as_bytes(), in_b, 4096, in_l_p) == 0 {
+                let el = mk_copy_s(out_b, "missing uri argument".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+            }
+            let pl2 = mk_file_uri_to_path(in_b, sx_mem_load_u64(in_l_p), out_b, 4096);
+            if pl2 == MK_NEG1 {
+                let el = mk_copy_s(out_b, "invalid or unsafe file:// URI".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+            }
+            mm_tool_text_res(w, ip, il, out_b, pl2, 0); return 1;
+        }
+        if mk_eq_s(tname, tnl, "kit_b64url_encode".as_bytes()) == 1 {
+            if has_a == 0 || mj_obj_str(arp, arl, "text".as_bytes(), in_b, 32768, in_l_p) == 0 {
+                let el = mk_copy_s(out_b, "missing text argument".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+            }
+            let el = mk_b64u_enc(in_b, sx_mem_load_u64(in_l_p), out_b, 65536);
+            mm_tool_text_res(w, ip, il, out_b, el, 0); return 1;
+        }
+        if mk_eq_s(tname, tnl, "kit_b64url_decode".as_bytes()) == 1 {
+            if has_a == 0 || mj_obj_str(arp, arl, "token".as_bytes(), in_b, 32768, in_l_p) == 0 {
+                let el = mk_copy_s(out_b, "missing token argument".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+            }
+            let dl = mk_b64u_dec(in_b, sx_mem_load_u64(in_l_p), out_b, 65536);
+            if dl == MK_NEG1 {
+                let el = mk_copy_s(out_b, "invalid base64url token".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+            }
+            mm_tool_text_res(w, ip, il, out_b, dl, 0); return 1;
+        }
+        let el = mk_copy_s(out_b, "unknown tool".as_bytes()); mm_tool_text_res(w, ip, il, out_b, el, 1); return 1;
+    }
+    mm_write_rpc_err(w, ip, il, "-32601".as_bytes(), "Method not found".as_bytes()); 1
+}
+
+// Verify Bearer JWT policy (fail closed on alg=none, HMAC, bad b64url, iss/aud/exp/nbf, missing scopes).
+// Returns: 0=ok, 1=missing(401), 2=invalid(401 invalid_token), 3=insufficient_scope(403), 4=sig_unavailable(503).
+fn mm_check_bearer(ar: u64, tok_p: u64, tok_l: u64) -> u64 {
+    if tok_l == 0 { return 1; }
+    let d1 = mk_find_b(tok_p, tok_l, 46);
+    if d1 == MK_NEG1 || d1 == 0 { return 2; }
+    let d2r = mk_find_b(tok_p + d1 + 1, tok_l - d1 - 1, 46);
+    if d2r == MK_NEG1 || d2r == 0 { return 2; }
+    let sig_p = tok_p + d1 + 1 + d2r + 1;
+    let sig_l = tok_l - d1 - 1 - d2r - 1;
+    if sig_l == 0 || mk_find_b(sig_p, sig_l, 46) != MK_NEG1 { return 2; }
+    let sc = ar + MK_TMP_OFF + 524288;
+    let hb = sc; let pb = sc + 4096; let sb = sc + 36864;
+    let hl = mk_b64u_dec(tok_p, d1, hb, 4000);
+    let pl = mk_b64u_dec(tok_p + d1 + 1, d2r, pb, 32000);
+    let sl = mk_b64u_dec(sig_p, sig_l, sb, 4000);
+    if hl == MK_NEG1 || pl == MK_NEG1 || sl == MK_NEG1 { return 2; }
+    if mj_valid(hb, hl) == 0 || mj_valid(pb, pl) == 0 { return 2; }
+    // Allowlist strictly asymmetric JWS algs matching remote.rs ALGORITHMS (never none or HS*).
+    let alg_b = sc + 41000; let alg_lp = sc + 41064;
+    if mj_obj_str(hb, hl, "alg".as_bytes(), alg_b, 32, alg_lp) == 0 { return 2; }
+    let al = sx_mem_load_u64(alg_lp);
+    let alg_ok = if mk_eq_s(alg_b, al, "ES256".as_bytes()) == 1 || mk_eq_s(alg_b, al, "ES384".as_bytes()) == 1
+        || mk_eq_s(alg_b, al, "RS256".as_bytes()) == 1 || mk_eq_s(alg_b, al, "RS384".as_bytes()) == 1
+        || mk_eq_s(alg_b, al, "RS512".as_bytes()) == 1 || mk_eq_s(alg_b, al, "PS256".as_bytes()) == 1
+        || mk_eq_s(alg_b, al, "PS384".as_bytes()) == 1 || mk_eq_s(alg_b, al, "PS512".as_bytes()) == 1
+        || mk_eq_s(alg_b, al, "EdDSA".as_bytes()) == 1 { 1 } else { 0 };
+    if alg_ok == 0 { return 2; }
+    // Reject critical extensions if present.
+    let vp = sc + 41080; let vl = sc + 41088;
+    if mj_obj_get(hb, hl, "crit".as_bytes(), vp, vl) == 1 { return 2; }
+    // Signature verification requires craton::auth::oidc_jwks_verify via silex.pkg; fail closed!
+    if sx_mem_load_u64(ar + ST_INSEC_DEV) == 0 { return 4; }
+    // Required claims: iss, aud, sub, exp (+ optional nbf) with 60s leeway.
+    let iss_b = sc + 41100; let iss_lp = sc + 41620;
+    if mj_obj_str(pb, pl, "iss".as_bytes(), iss_b, 512, iss_lp) == 0 { return 2; }
+    if mk_eq_mem(iss_b, sx_mem_load_u64(iss_lp), sx_mem_load_u64(ar + ST_ISS_P), sx_mem_load_u64(ar + ST_ISS_L)) == 0 { return 2; }
+    if mj_obj_get(pb, pl, "aud".as_bytes(), vp, vl) == 0 { return 2; }
+    if mj_val_has_str(sx_mem_load_u64(vp), sx_mem_load_u64(vl), sx_mem_load_u64(ar + ST_RES_P), sx_mem_load_u64(ar + ST_RES_L)) == 0 { return 2; }
+    let sub_b = sc + 41640; let sub_lp = sc + 42160;
+    if mj_obj_str(pb, pl, "sub".as_bytes(), sub_b, 512, sub_lp) == 0 || sx_mem_load_u64(sub_lp) == 0 { return 2; }
+    let now = mk_realtime_sec(ar);
+    let num_b = sc + 42176;
+    if mj_obj_get(pb, pl, "exp".as_bytes(), vp, vl) == 0 || mk_parse_u64(sx_mem_load_u64(vp), sx_mem_load_u64(vl), num_b) == 0 { return 2; }
+    if now > sx_mem_load_u64(num_b) + 60 { return 2; }
+    if mj_obj_get(pb, pl, "nbf".as_bytes(), vp, vl) == 1 {
+        if mk_parse_u64(sx_mem_load_u64(vp), sx_mem_load_u64(vl), num_b) == 0 { return 2; }
+        if now + 60 < sx_mem_load_u64(num_b) { return 2; }
+    }
+    // Required scopes (space-separated in `MCP_REQUIRED_SCOPES`).
+    let req_p = sx_mem_load_u64(ar + ST_REQ_SC_P); let req_l = sx_mem_load_u64(ar + ST_REQ_SC_L);
+    if req_l > 0 {
+        let sc_b = sc + 42200; let sc_lp = sc + 43224;
+        let has_sc = mj_obj_str(pb, pl, "scope".as_bytes(), sc_b, 1024, sc_lp);
+        let scl = if has_sc == 1 { sx_mem_load_u64(sc_lp) } else { 0 };
+        let mut pos: u64 = 0;
+        while pos < req_l {
+            while pos < req_l && mk_ld_u8(req_p + pos) == 32 { pos = pos + 1; }
+            let rs = pos;
+            while pos < req_l && mk_ld_u8(req_p + pos) != 32 { pos = pos + 1; }
+            if pos > rs {
+                let mut found: u64 = 0;
+                if has_sc == 1 {
+                    let mut sp: u64 = 0;
+                    while sp < scl && found == 0 {
+                        while sp < scl && mk_ld_u8(sc_b + sp) == 32 { sp = sp + 1; }
+                        let ss = sp;
+                        while sp < scl && mk_ld_u8(sc_b + sp) != 32 { sp = sp + 1; }
+                        if sp > ss && mk_eq_mem(sc_b + ss, sp - ss, req_p + rs, pos - rs) == 1 { found = 1; }
+                    }
+                }
+                if found == 0 { return 3; }
+            }
+        }
+    }
+    0
+}
+
+fn mm_hdr_get(hp: u64, hl: u64, name: &[u8], op: u64, ol: u64) -> u64 {
+    let mut pos: u64 = 0;
+    while pos < hl {
+        let nl = mk_find_b(hp + pos, hl - pos, 10);
+        let ll = if nl == MK_NEG1 { hl - pos } else { nl };
+        let el = if ll > 0 && mk_ld_u8(hp + pos + ll - 1) == 13 { ll - 1 } else { ll };
+        let col = mk_find_b(hp + pos, el, 58);
+        if col != MK_NEG1 && mk_eq_ci_s(hp + pos, col, name) == 1 {
+            mk_trim(hp + pos + col + 1, el - col - 1, op, ol); return 1;
+        }
+        if nl == MK_NEG1 { pos = hl; } else { pos = pos + nl + 1; }
+    }
+    let _ = sx_mem_store_u64(op, 0); let _ = sx_mem_store_u64(ol, 0); 0
+}
+
+fn mm_send_http(ar: u64, fd: u64, ka: u64, code: u64, reason: &[u8], ctype: &[u8], extra_p: u64, extra_l: u64, body_p: u64, body_l: u64) {
+    let hw = ar + ST_SCRATCH + 2048; wb_init(hw, ar + MK_HDR_OFF, MK_HDR_CAP);
+    wb_s(hw, "HTTP/1.1 ".as_bytes()); wb_u64(hw, code); wb_b(hw, 32); wb_s(hw, reason); wb_s(hw, "\r\n".as_bytes());
+    if ctype.len() > 0 { wb_s(hw, "content-type: ".as_bytes()); wb_s(hw, ctype); wb_s(hw, "\r\n".as_bytes()); }
+    wb_s(hw, "x-content-type-options: nosniff\r\nreferrer-policy: no-referrer\r\n".as_bytes());
+    if extra_l > 0 { wb_mem(hw, extra_p, extra_l); }
+    wb_s(hw, "content-length: ".as_bytes()); wb_u64(hw, body_l); wb_s(hw, "\r\n".as_bytes());
+    if ka != 0 { wb_s(hw, "connection: keep-alive\r\n".as_bytes()); } else { wb_s(hw, "connection: close\r\n".as_bytes()); }
+    wb_s(hw, "\r\n".as_bytes());
+    let _ = mk_write_all(fd, wb_ptr(hw), wb_len(hw));
+    if body_l > 0 { let _ = mk_write_all(fd, body_p, body_l); }
+}
+
+fn mm_handle_http(ar: u64, fd: u64, raw: u64, rlen: u64) -> u64 {
+    let mut he: u64 = 0; let mut i: u64 = 0;
+    while i + 3 < rlen && he == 0 {
+        if mk_ld_u8(raw + i) == 13 && mk_ld_u8(raw + i + 1) == 10 && mk_ld_u8(raw + i + 2) == 13 && mk_ld_u8(raw + i + 3) == 10 { he = i + 4; }
+        i = i + 1;
+    }
+    if he == 0 { if rlen >= 16384 { mm_send_http(ar, fd, 0, 431, "Header Too Large".as_bytes(), "".as_bytes(), 0, 0, 0, 0); return 2; } return 0; }
+    let eol = mk_find_b(raw, he, 10);
+    let rll = if eol > 0 && mk_ld_u8(raw + eol - 1) == 13 { eol - 1 } else { eol };
+    let sp1 = mk_find_b(raw, rll, 32);
+    if sp1 == MK_NEG1 || sp1 == 0 { mm_send_http(ar, fd, 0, 400, "Bad Request".as_bytes(), "".as_bytes(), 0, 0, 0, 0); return 2; }
+    let sp2r = mk_find_b(raw + sp1 + 1, rll - sp1 - 1, 32);
+    if sp2r == MK_NEG1 || sp2r == 0 { mm_send_http(ar, fd, 0, 400, "Bad Request".as_bytes(), "".as_bytes(), 0, 0, 0, 0); return 2; }
+    let mp = raw; let ml = sp1; let tp = raw + sp1 + 1; let tl = sp2r;
+    let qm = mk_find_b(tp, tl, 63); let pl = if qm == MK_NEG1 { tl } else { qm };
+    let hp = raw + eol + 1; let hl = he - eol - 1;
+    let vp = ar + ST_SCRATCH + 2100; let vl = ar + ST_SCRATCH + 2108;
+    // Anti-smuggling: reject Transfer-Encoding
+    if mm_hdr_get(hp, hl, "transfer-encoding".as_bytes(), vp, vl) == 1 {
+        mm_send_http(ar, fd, 0, 400, "Bad Request".as_bytes(), "".as_bytes(), 0, 0, 0, 0); return 2;
+    }
+    let mut cl: u64 = 0;
+    if mm_hdr_get(hp, hl, "content-length".as_bytes(), vp, vl) == 1 {
+        let nb = ar + ST_SCRATCH + 2116;
+        if mk_parse_u64(sx_mem_load_u64(vp), sx_mem_load_u64(vl), nb) == 0 {
+            mm_send_http(ar, fd, 0, 400, "Bad Request".as_bytes(), "".as_bytes(), 0, 0, 0, 0); return 2;
+        }
+        cl = sx_mem_load_u64(nb);
+        if cl > 1048576 { mm_send_http(ar, fd, 0, 413, "Payload Too Large".as_bytes(), "".as_bytes(), 0, 0, 0, 0); return 2; }
+    }
+    if rlen < he + cl { return 0; }
+    let mut ka: u64 = 1;
+    if mm_hdr_get(hp, hl, "connection".as_bytes(), vp, vl) == 1 && mk_eq_ci_s(sx_mem_load_u64(vp), sx_mem_load_u64(vl), "close".as_bytes()) == 1 { ka = 0; }
+    let bw = ar + ST_SCRATCH + 2160; wb_init(bw, ar + MK_BODY_OFF, MK_BODY_CAP);
+    let ew = ar + ST_SCRATCH + 2200; wb_init(ew, ar + ST_SCRATCH + 2240, 2048);
+    // /health
+    if mk_eq_s(mp, ml, "GET".as_bytes()) == 1 && mk_eq_s(tp, pl, "/health".as_bytes()) == 1 {
+        wb_s(bw, "{\"ok\":true,\"service\":\"mcp-kit\",\"version\":\"0.1.0\",\"revision\":\"".as_bytes());
+        wb_json_esc(bw, sx_mem_load_u64(ar + ST_REV_P), sx_mem_load_u64(ar + ST_REV_L));
+        wb_s(bw, "\"}".as_bytes());
+        mm_send_http(ar, fd, ka, 200, "OK".as_bytes(), "application/json".as_bytes(), 0, 0, wb_ptr(bw), wb_len(bw));
+        return if ka != 0 { 1 } else { 2 };
+    }
+    // RFC 9728 OAuth protected resource metadata
+    let wk_mcp = ar + ST_SCRATCH + 4400; let wkw = ar + ST_SCRATCH + 4600;
+    wb_init(wkw, wk_mcp, 256); wb_s(wkw, "/.well-known/oauth-protected-resource".as_bytes());
+    let rp = sx_mem_load_u64(ar + ST_PATH_P); let rl = sx_mem_load_u64(ar + ST_PATH_L);
+    if mk_eq_s(rp, rl, "/".as_bytes()) == 0 { wb_mem(wkw, rp, rl); }
+    if mk_eq_s(mp, ml, "GET".as_bytes()) == 1 && (mk_eq_s(tp, pl, "/.well-known/oauth-protected-resource".as_bytes()) == 1 || mk_eq_mem(tp, pl, wk_mcp, wb_len(wkw)) == 1) {
+        wb_s(bw, "{\"resource\":".as_bytes()); wb_json_str(bw, sx_mem_load_u64(ar + ST_RES_P), sx_mem_load_u64(ar + ST_RES_L));
+        wb_s(bw, ",\"authorization_servers\":[".as_bytes()); wb_json_str(bw, sx_mem_load_u64(ar + ST_ISS_P), sx_mem_load_u64(ar + ST_ISS_L));
+        wb_s(bw, "],\"bearer_methods_supported\":[\"header\"]".as_bytes());
+        let sp = sx_mem_load_u64(ar + ST_SCOPES_P); let sl = sx_mem_load_u64(ar + ST_SCOPES_L);
+        if sl > 0 {
+            wb_s(bw, ",\"scopes_supported\":[".as_bytes());
+            let mut pos: u64 = 0; let mut first: u64 = 1;
+            while pos < sl {
+                while pos < sl && mk_ld_u8(sp + pos) == 32 { pos = pos + 1; }
+                let ss = pos; while pos < sl && mk_ld_u8(sp + pos) != 32 { pos = pos + 1; }
+                if pos > ss { if first == 0 { wb_b(bw, 44); } first = 0; wb_json_str(bw, sp + ss, pos - ss); }
+            }
+            wb_b(bw, 93);
+        }
+        wb_b(bw, 125);
+        wb_s(ew, "cache-control: public, max-age=3600\r\naccess-control-allow-origin: *\r\n".as_bytes());
+        mm_send_http(ar, fd, ka, 200, "OK".as_bytes(), "application/json".as_bytes(), wb_ptr(ew), wb_len(ew), wb_ptr(bw), wb_len(bw));
+        return if ka != 0 { 1 } else { 2 };
+    }
+    // POST <path> (Streamable HTTP MCP)
+    if mk_eq_s(mp, ml, "POST".as_bytes()) == 1 && mk_eq_mem(tp, pl, rp, rl) == 1 {
+        let mut tok_p: u64 = 0; let mut tok_l: u64 = 0;
+        if mm_hdr_get(hp, hl, "authorization".as_bytes(), vp, vl) == 1 {
+            let avp = sx_mem_load_u64(vp); let avl = sx_mem_load_u64(vl);
+            let sp = mk_find_b(avp, avl, 32);
+            if sp != MK_NEG1 && mk_eq_ci_s(avp, sp, "bearer".as_bytes()) == 1 {
+                mk_trim(avp + sp + 1, avl - sp - 1, vp, vl);
+                tok_p = sx_mem_load_u64(vp); tok_l = sx_mem_load_u64(vl);
+            }
+        }
+        let auth = mm_check_bearer(ar, tok_p, tok_l);
+        if auth != 0 {
+            wb_s(ew, "www-authenticate: Bearer resource_metadata=\"".as_bytes());
+            wb_mem(ew, sx_mem_load_u64(ar + ST_META_P), sx_mem_load_u64(ar + ST_META_L));
+            wb_b(ew, 34);
+            if auth == 2 { wb_s(ew, ", error=\"invalid_token\"".as_bytes()); }
+            else if auth == 3 { wb_s(ew, ", error=\"insufficient_scope\"".as_bytes()); }
+            wb_s(ew, "\r\n".as_bytes());
+            if auth == 4 {
+                wb_s(bw, "{\"error\":\"jwks_verifier_unavailable\",\"detail\":\"requires craton::auth::oidc_jwks_verify\"}".as_bytes());
+                mm_send_http(ar, fd, ka, 503, "Service Unavailable".as_bytes(), "application/json".as_bytes(), wb_ptr(ew), wb_len(ew), wb_ptr(bw), wb_len(bw));
+            } else if auth == 3 {
+                mm_send_http(ar, fd, ka, 403, "Forbidden".as_bytes(), "".as_bytes(), wb_ptr(ew), wb_len(ew), wb_ptr(bw), wb_len(bw));
+            } else {
+                mm_send_http(ar, fd, ka, 401, "Unauthorized".as_bytes(), "".as_bytes(), wb_ptr(ew), wb_len(ew), wb_ptr(bw), wb_len(bw));
+            }
+            return if ka != 0 { 1 } else { 2 };
+        }
+        let bp = raw + he; let bl = cl;
+        if mm_handle_one(ar, bp, bl, bw) == 0 {
+            mm_send_http(ar, fd, ka, 202, "Accepted".as_bytes(), "".as_bytes(), 0, 0, 0, 0);
+        } else {
+            mm_send_http(ar, fd, ka, 200, "OK".as_bytes(), "application/json".as_bytes(), 0, 0, wb_ptr(bw), wb_len(bw));
+        }
+        return if ka != 0 { 1 } else { 2 };
+    }
+    mm_send_http(ar, fd, ka, 404, "Not Found".as_bytes(), "text/plain".as_bytes(), 0, 0, 0, 0);
+    if ka != 0 { 1 } else { 2 }
+}
