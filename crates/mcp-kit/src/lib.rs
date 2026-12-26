@@ -15,21 +15,25 @@
 //! - [`embed`] (feature `embed`): local embeddings with a small static model,
 //!   downloaded once and shared by every Sylphx tool.
 
+#[cfg(feature = "licence")]
+mod b64url;
+pub mod cache;
 #[cfg(feature = "embed")]
 pub mod embed;
 #[cfg(feature = "licence")]
 pub mod licence;
-pub mod cache;
-pub mod star_hint;
 #[cfg(feature = "remote")]
 pub mod remote;
+pub mod roots;
 #[cfg(feature = "search")]
 pub mod search;
-pub mod roots;
 #[cfg(feature = "server")]
 pub mod server;
 #[cfg(feature = "setup")]
 pub mod setup;
+#[cfg(feature = "embed")]
+mod sha256;
+pub mod star_hint;
 
 #[cfg(feature = "server")]
 pub use rmcp;

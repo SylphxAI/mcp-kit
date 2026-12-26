@@ -16,7 +16,6 @@
 //! vectors computed by `model2vec` itself.
 
 use anyhow::{bail, Context, Result};
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -133,7 +132,7 @@ fn download(spec: &Spec, dir: &Path, base_url: Option<&str>) -> Result<()> {
         let mut res = agent.get(&format!("{base}/{name}")).call().with_context(|| format!("downloading {name}"))?;
         let mut bytes = Vec::new();
         res.body_mut().with_config().limit(limit + 1).reader().read_to_end(&mut bytes).with_context(|| format!("downloading {name}"))?;
-        let got = hex(&Sha256::digest(&bytes));
+        let got = hex(&crate::sha256::digest(&bytes));
         if !sha.is_empty() && got != sha {
             bail!("{name} failed verification (sha256 {got}, {} bytes)", bytes.len());
         }
