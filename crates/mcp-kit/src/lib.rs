@@ -20,6 +20,7 @@ mod b64url;
 pub mod cache;
 #[cfg(feature = "embed")]
 pub mod embed;
+pub(crate) mod kit_policy;
 #[cfg(feature = "licence")]
 pub mod licence;
 #[cfg(feature = "remote")]

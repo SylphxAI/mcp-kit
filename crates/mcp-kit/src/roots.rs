@@ -9,7 +9,10 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     let b = rest.as_bytes();
     let mut bytes = Vec::with_capacity(b.len());
     let mut i = 0;
-    let hex = |c: u8| (c as char).to_digit(16);
+    let hex = |c: u8| {
+        let v = crate::kit_policy::mk_hex_val_or_16(u64::from(c));
+        (v < 16).then_some(v as u32)
+    };
     while i < b.len() {
         if b[i] == b'%' && i + 2 < b.len() {
             if let (Some(x), Some(y)) = (hex(b[i + 1]), hex(b[i + 2])) {
@@ -23,7 +26,16 @@ pub fn file_uri_to_path(uri: &str) -> Option<PathBuf> {
     }
     let s = String::from_utf8(bytes).ok()?;
     // file:///C:/x on Windows
-    let s = if s.len() > 3 && s.as_bytes()[0] == b'/' && s.as_bytes()[2] == b':' { s[1..].to_string() } else { s };
+    let s = if crate::kit_policy::mk_win_drive_prefix(
+        s.len() as u64,
+        u64::from(s.as_bytes().first().copied().unwrap_or(0)),
+        u64::from(s.as_bytes().get(2).copied().unwrap_or(0)),
+    ) != 0
+    {
+        s[1..].to_string()
+    } else {
+        s
+    };
     Some(PathBuf::from(s))
 }
 
@@ -60,7 +72,11 @@ pub fn pick(src: &Sources) -> Result<PathBuf, String> {
         return Ok(r.clone());
     }
     let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    if cwd.parent().is_none() || Some(&cwd) == dirs::home_dir().as_ref() {
+    if crate::kit_policy::mk_cwd_allowed(
+        u64::from(cwd.parent().is_some()),
+        u64::from(Some(&cwd) == dirs::home_dir().as_ref()),
+    ) == 0
+    {
         return Err("No project selected: pass `root` (absolute path), or start the server from the project directory.".into());
     }
     Ok(cwd)

@@ -5,7 +5,7 @@ use std::collections::HashMap;
 
 /// Push the whole identifier and its sub-words.
 pub fn push_ident(word: &str, out: &mut Vec<String>) {
-    if word.len() < 2 || word.len() > 64 {
+    if crate::kit_policy::mk_ident_len_ok(word.len() as u64) == 0 {
         return;
     }
     let lower = word.to_ascii_lowercase();
@@ -16,15 +16,23 @@ pub fn push_ident(word: &str, out: &mut Vec<String>) {
         for i in 0..chars.len() {
             let c = chars[i];
             let boundary = i > 0
-                && ((c.is_ascii_uppercase()
-                    && (chars[i - 1].is_ascii_lowercase()
-                        || chars[i - 1].is_ascii_digit()
-                        || (i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase() && chars[i - 1].is_ascii_uppercase())))
-                    || (c.is_ascii_digit() != chars[i - 1].is_ascii_digit()));
+                && crate::kit_policy::mk_ident_split_boundary(
+                    u64::from(chars[i - 1].is_ascii_lowercase()),
+                    u64::from(chars[i - 1].is_ascii_uppercase()),
+                    u64::from(chars[i - 1].is_ascii_digit()),
+                    u64::from(c.is_ascii_uppercase()),
+                    u64::from(c.is_ascii_digit()),
+                    u64::from(i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase()),
+                ) != 0;
             if boundary && !cur.is_empty() {
                 parts.push(std::mem::take(&mut cur));
             }
-            cur.push(c.to_ascii_lowercase());
+            let lc = if c.is_ascii() {
+                crate::kit_policy::mk_ascii_lower(u64::from(c as u8)) as u8 as char
+            } else {
+                c
+            };
+            cur.push(lc);
         }
         if !cur.is_empty() {
             parts.push(cur);
@@ -46,7 +54,7 @@ pub fn tokenize(text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut start: Option<usize> = None;
     for (i, ch) in text.char_indices() {
-        let word = ch.is_ascii_alphanumeric() || ch == '_';
+        let word = ch.is_ascii() && crate::kit_policy::mk_ident_word_byte(u64::from(ch as u8)) != 0;
         match (word, start) {
             (true, None) => start = Some(i),
             (false, Some(s)) => {
@@ -82,7 +90,12 @@ pub fn chunk_terms(body: &str, symbol: Option<&str>, path_terms: &[String]) -> (
     let mut tf: HashMap<String, u16> = HashMap::new();
     let mut len = 0u32;
     // Very long chunks (minified or generated code) are capped.
-    let body = if body.len() > 64 * 1024 { &body[..floor_char(body, 64 * 1024)] } else { body };
+    let max_bytes = crate::kit_policy::mk_chunk_max_bytes() as usize;
+    let body = if body.len() > max_bytes {
+        &body[..floor_char(body, max_bytes)]
+    } else {
+        body
+    };
     for t in tokenize(body) {
         let e = tf.entry(t).or_insert(0);
         *e = e.saturating_add(1);

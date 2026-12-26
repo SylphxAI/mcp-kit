@@ -32,17 +32,15 @@ pub(crate) fn encode(input: &[u8]) -> String {
 pub(crate) fn decode(input: &str) -> Result<Vec<u8>, ()> {
     let b = input.as_bytes();
     let rem = b.len() % 4;
-    if rem == 1 {
+    if crate::kit_policy::mk_b64_rem_valid(rem as u64) == 0 {
         return Err(());
     }
     let val = |c: u8| -> Result<u8, ()> {
-        match c {
-            b'A'..=b'Z' => Ok(c - b'A'),
-            b'a'..=b'z' => Ok(c - b'a' + 26),
-            b'0'..=b'9' => Ok(c - b'0' + 52),
-            b'-' => Ok(62),
-            b'_' => Ok(63),
-            _ => Err(()),
+        let v = crate::kit_policy::mk_b64_val_or_64(u64::from(c));
+        if v < 64 {
+            Ok(v as u8)
+        } else {
+            Err(())
         }
     };
     let mut out = Vec::with_capacity((b.len() * 3) / 4);
@@ -57,13 +55,13 @@ pub(crate) fn decode(input: &str) -> Result<Vec<u8>, ()> {
     }
     if rem == 2 {
         let (a, c) = (val(b[i])?, val(b[i + 1])?);
-        if c & 0x0f != 0 {
+        if crate::kit_policy::mk_b64_pad_bits_ok(rem as u64, u64::from(c)) == 0 {
             return Err(());
         }
         out.push((a << 2) | (c >> 4));
     } else if rem == 3 {
         let (a, c, d) = (val(b[i])?, val(b[i + 1])?, val(b[i + 2])?);
-        if d & 0x03 != 0 {
+        if crate::kit_policy::mk_b64_pad_bits_ok(rem as u64, u64::from(d)) == 0 {
             return Err(());
         }
         out.push((a << 2) | (c >> 4));
