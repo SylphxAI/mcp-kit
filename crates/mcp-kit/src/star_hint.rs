@@ -9,7 +9,6 @@ use std::path::Path;
 
 const FILE_NAME: &str = "star-hint";
 const SHOWN: &str = "shown";
-const SHOW_AFTER_RUNS: u32 = 5;
 
 /// What the environment says about where the run is happening.
 pub struct Context {
@@ -31,25 +30,30 @@ impl Context {
     }
 
     fn quiet(&self) -> bool {
-        self.mcp || !self.stderr_is_tty || self.ci || self.opted_out
+        crate::kit_policy::mk_star_quiet(
+            u64::from(self.mcp),
+            u64::from(self.stderr_is_tty),
+            u64::from(self.ci),
+            u64::from(self.opted_out),
+        ) != 0
     }
 }
 
 /// Decide from the stored counter text. Returns the text to store next and
 /// whether to print the line now.
 pub fn step(stored: Option<&str>, context: &Context) -> (Option<String>, bool) {
-    if context.quiet() {
-        return (None, false);
-    }
+    let quiet = context.quiet();
     let stored = stored.map(str::trim).unwrap_or("");
-    if stored == SHOWN {
-        return (None, false);
-    }
-    let runs = stored.parse::<u32>().unwrap_or(0).saturating_add(1);
-    if runs >= SHOW_AFTER_RUNS {
-        (Some(SHOWN.to_string()), true)
-    } else {
-        (Some(runs.to_string()), false)
+    let already_shown = stored == SHOWN;
+    let prev_runs = stored.parse::<u32>().unwrap_or(0);
+    match crate::kit_policy::mk_star_next_action(
+        u64::from(quiet),
+        u64::from(already_shown),
+        u64::from(prev_runs),
+    ) {
+        0 => (None, false),
+        2 => (Some(SHOWN.to_string()), true),
+        _ => (Some(prev_runs.saturating_add(1).to_string()), false),
     }
 }
 

@@ -1,0 +1,171 @@
+// Single-source policy, codec, URI, tokenizer & state-machine kernels for mcp-kit (zero deps).
+
+#[export_c]
+#[total]
+fn mk_b64_rem_valid(rem: u64) -> u64 {
+    if rem == 1 {
+        return 0;
+    }
+    1
+}
+
+#[export_c]
+#[total]
+fn mk_b64_val_or_64(b: u64) -> u64 {
+    if b >= 65 && b <= 90 {
+        return b - 65;
+    }
+    if b >= 97 && b <= 122 {
+        return b - 97 + 26;
+    }
+    if b >= 48 && b <= 57 {
+        return b - 48 + 52;
+    }
+    if b == 45 {
+        return 62;
+    }
+    if b == 95 {
+        return 63;
+    }
+    64
+}
+
+#[export_c]
+#[total]
+fn mk_b64_pad_bits_ok(rem: u64, last_val: u64) -> u64 {
+    if rem == 2 {
+        if (last_val & 15) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if rem == 3 {
+        if (last_val & 3) == 0 {
+            return 1;
+        }
+        return 0;
+    }
+    1
+}
+
+#[export_c]
+#[total]
+fn mk_hex_val_or_16(b: u64) -> u64 {
+    if b >= 48 && b <= 57 {
+        return b - 48;
+    }
+    if b >= 65 && b <= 70 {
+        return b - 65 + 10;
+    }
+    if b >= 97 && b <= 102 {
+        return b - 97 + 10;
+    }
+    16
+}
+
+#[export_c]
+#[total]
+fn mk_win_drive_prefix(len: u64, b0: u64, b2: u64) -> u64 {
+    if len > 3 && b0 == 47 && b2 == 58 {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_cwd_allowed(has_parent: u64, is_home: u64) -> u64 {
+    if has_parent != 0 && is_home == 0 {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_override_accept(policy_utf8: u64, is_nonempty: u64, is_utf8: u64) -> u64 {
+    if policy_utf8 != 0 {
+        if is_utf8 != 0 {
+            return 1;
+        }
+        return 0;
+    }
+    if is_nonempty != 0 {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_ident_len_ok(len: u64) -> u64 {
+    if len >= 2 && len <= 64 {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_ident_word_byte(b: u64) -> u64 {
+    if (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_ident_split_boundary(
+    prev_lower: u64,
+    prev_upper: u64,
+    prev_digit: u64,
+    cur_upper: u64,
+    cur_digit: u64,
+    next_lower: u64,
+) -> u64 {
+    if cur_upper != 0 && (prev_lower != 0 || prev_digit != 0 || (prev_upper != 0 && next_lower != 0))
+    {
+        return 1;
+    }
+    if cur_digit != prev_digit {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_ascii_lower(b: u64) -> u64 {
+    if b >= 65 && b <= 90 {
+        return b + 32;
+    }
+    b
+}
+
+#[export_c]
+#[total]
+fn mk_chunk_max_bytes() -> u64 {
+    65536
+}
+
+#[export_c]
+#[total]
+fn mk_star_quiet(mcp: u64, stderr_is_tty: u64, ci: u64, opted_out: u64) -> u64 {
+    if mcp != 0 || stderr_is_tty == 0 || ci != 0 || opted_out != 0 {
+        return 1;
+    }
+    0
+}
+
+#[export_c]
+#[total]
+fn mk_star_next_action(quiet: u64, already_shown: u64, prev_runs: u64) -> u64 {
+    if quiet != 0 || already_shown != 0 {
+        return 0;
+    }
+    if prev_runs >= 4 {
+        return 2;
+    }
+    1
+}

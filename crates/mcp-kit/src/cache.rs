@@ -51,9 +51,12 @@ fn root_from(
     platform: impl FnOnce() -> Option<PathBuf>,
     temp: impl FnOnce() -> PathBuf,
 ) -> Option<PathBuf> {
-    let value = get(env).filter(|v| match override_policy {
-        Override::NonEmpty => !v.is_empty(),
-        Override::Utf8 => v.to_str().is_some(),
+    let value = get(env).filter(|v| {
+        crate::kit_policy::mk_override_accept(
+            u64::from(matches!(override_policy, Override::Utf8)),
+            u64::from(!v.is_empty()),
+            u64::from(v.to_str().is_some()),
+        ) != 0
     });
     if let Some(value) = value {
         return Some(value.into());
